@@ -16,6 +16,7 @@ const COMMAND_QUEUE = 'device-ingest.commands'
 const COMMAND_BINDING = 'v1.commands.#'
 // a command that waited longer is stale, and a late "switch on" is worse than a lost one (D-6)
 const COMMAND_TTL_MS = 30_000
+const RECONCILE_RETRY_DELAY_MS = 5000
 
 /** A command message with the ways to settle it. Each settles on the channel it came from. */
 export type CommandDelivery = {
@@ -40,6 +41,8 @@ export type AmqpListeners = {
 
 export type AmqpConnection = {
   isConnected: () => boolean
+  /** RabbitMQ stops accepting publishes, e.g. when it is low on memory. */
+  isBlocked: () => boolean
   publish: (routingKey: string, content: Buffer, options: PublishOptions) => Promise<unknown>
   /** Starts or cancels the command consumer, also again after a reconnect. */
   setConsumingCommands: (consuming: boolean) => Promise<void>
@@ -49,13 +52,26 @@ export type AmqpConnection = {
 export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpConnection => {
   const connection = connectAmqp(url)
   connection.on('connect', listeners.onConnect)
-  connection.on('disconnect', listeners.onDisconnect)
-  connection.on('unblocked', listeners.onUnblocked)
+  connection.on('disconnect', () => {
+    // the channel is gone with the connection, setup hands over the next one
+    commandChannel = undefined
+    consumerTag = undefined
+    listeners.onDisconnect()
+  })
+  connection.on('blocked', () => {
+    blocked = true
+  })
+  connection.on('unblocked', () => {
+    blocked = false
+    listeners.onUnblocked()
+  })
 
   let wantConsuming = false
   let commandChannel: ConfirmChannel | undefined
   let consumerTag: string | undefined
   let reconciling = false
+  let blocked = false
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
 
   const settle = (action: () => void, what: string, message: ConsumeMessage) => {
     try {
@@ -102,14 +118,20 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
           }
         } else if (!wantConsuming && consumerTag) {
           const tag = consumerTag
-          consumerTag = undefined
+          // kept until the cancel succeeded, so a failed one is tried again
           await channel.cancel(tag)
+          if (channel === commandChannel) {
+            consumerTag = undefined
+          }
         } else {
           return
         }
       }
     } catch (e) {
-      logger.error(`Changing the command consumer failed: ${e}`)
+      logger.error(`Changing the command consumer failed, trying again: ${e}`)
+      // the wanted state is checked again, so a failure never leaves the consumer in the wrong state
+      clearTimeout(retryTimer)
+      retryTimer = setTimeout(() => void reconcile(), RECONCILE_RETRY_DELAY_MS)
     } finally {
       reconciling = false
     }
@@ -139,6 +161,7 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
 
   return {
     isConnected: () => connection.isConnected(),
+    isBlocked: () => blocked,
     publish: (routingKey, content, options) =>
       channel.publish(EXCHANGE_NAME, routingKey, content, options),
     setConsumingCommands: async (consuming) => {
@@ -146,6 +169,7 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
       await reconcile()
     },
     close: async () => {
+      clearTimeout(retryTimer)
       await channel.close()
       await connection.close()
     },

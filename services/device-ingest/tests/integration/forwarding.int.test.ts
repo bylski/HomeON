@@ -155,4 +155,35 @@ describe('forwarding to RabbitMQ', () => {
 
     expect(messages.map((message) => message.fields.routingKey)).toEqual(['v1.discovery.kitchen'])
   })
+
+  it('replays a returned discovery to Mosquitto once its queue exists again', async () => {
+    const channel = await amqp.createChannel()
+    const telemetryChannel = await amqp.createChannel()
+    try {
+      await channel.deleteQueue(DISCOVERY_QUEUE)
+      const { queue: telemetryQueue } = await telemetryChannel.assertQueue('', { exclusive: true })
+      await telemetryChannel.bindQueue(telemetryQueue, EXCHANGE, 'v1.telemetry.#')
+
+      // no queue takes it, so RabbitMQ returns it and the bridge has to ask Mosquitto again
+      await publishDiscovery(sensorDevice('attic'))
+      // the bridge handles one client's messages in order, so once the reading is through, the
+      // discovery has been published (and returned) before the queue is declared again
+      await publisher.publishAsync(
+        'home-on/v1/telemetry/attic/ultrasonic_sensor',
+        JSON.stringify({ id: 'ultrasonic_sensor', metric: 'distance', value: 1, unit: 'cm' }),
+      )
+      await waitForMessages(telemetryQueue, 1)
+
+      await declareQueue(amqp, DISCOVERY_QUEUE, DISCOVERY_BINDING)
+
+      // longer than the first retry delay of 5 s
+      const [message] = await waitForMessages(DISCOVERY_QUEUE, 1, 20_000)
+      expect(message.fields.routingKey).toBe('v1.discovery.attic')
+      expect(body(message)).toEqual(sensorDevice('attic'))
+    } finally {
+      await declareQueue(amqp, DISCOVERY_QUEUE, DISCOVERY_BINDING)
+      await channel.close().catch(() => {})
+      await telemetryChannel.close().catch(() => {})
+    }
+  }, 30_000)
 })

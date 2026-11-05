@@ -2,7 +2,7 @@ import { integer, snakeCase, unique, varchar } from '@home-on/drizzle'
 import { devices } from './devices.js'
 import type { ComponentConfig } from '@home-on/generated/events'
 
-// the enum is kept in step with the discovery schema by the satisfies check
+// the satisfies check rejects unknown types and the never check below rejects missing ones
 const COMPONENT_TYPES = [
   'SENSOR',
   'SWITCH',
@@ -32,3 +32,7 @@ export const components = snakeCase.table(
 
 export type Component = typeof components.$inferSelect
 export type NewComponent = typeof components.$inferInsert
+
+type MissingComponentType = Exclude<ComponentConfig['type'], (typeof COMPONENT_TYPES)[number]>
+const allComponentTypesListed: [MissingComponentType] extends [never] ? true : never = true
+void allComponentTypesListed

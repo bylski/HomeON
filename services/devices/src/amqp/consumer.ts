@@ -25,7 +25,7 @@ const POOL_TIMEOUT_MESSAGE = 'timeout exceeded when trying to connect'
 const MAX_CAUSE_DEPTH = 10
 
 type MessageHandler = (routingKey: string, payload: DeviceDiscoveryEvent) => Promise<void>
-type SettleChannel = Pick<Channel, 'ack' | 'reject'>
+type SettleChannel = Pick<Channel, 'ack' | 'reject'> & Partial<Pick<Channel, 'once' | 'off'>>
 
 const isTemporaryError = (error: unknown): boolean => {
   let current = error
@@ -96,6 +96,25 @@ export const processMessage = async (
     return
   }
 
+  // the broker redelivers the message on the next channel, so a loop must not outlive its channel
+  const channelClosed = new AbortController()
+  const onChannelClose = () => channelClosed.abort()
+  channel.once?.('close', onChannelClose)
+  const stop = signal ? AbortSignal.any([signal, channelClosed.signal]) : channelClosed.signal
+  try {
+    await retryUntilSettled(channel, message, payload, handle, stop)
+  } finally {
+    channel.off?.('close', onChannelClose)
+  }
+}
+
+const retryUntilSettled = async (
+  channel: SettleChannel,
+  message: ConsumeMessage,
+  payload: DeviceDiscoveryEvent,
+  handle: MessageHandler,
+  signal: AbortSignal,
+) => {
   let delay = INITIAL_RETRY_DELAY_MS
   for (;;) {
     try {
@@ -111,7 +130,7 @@ export const processMessage = async (
         `Temporary failure for ${message.fields.routingKey}, retrying in ${delay} ms: ${error}`,
       )
       await sleep(delay, signal)
-      if (signal?.aborted) {
+      if (signal.aborted) {
         return
       }
       delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS)

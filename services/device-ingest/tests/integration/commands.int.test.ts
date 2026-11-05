@@ -97,8 +97,21 @@ describe('forwarding commands to MQTT', () => {
     sendCommand(KEY, COMMAND)
 
     await vi.waitFor(() => expect(received).toEqual([COMMAND]), { timeout: 10_000, interval: 100 })
-    // acked, so it is neither waiting nor redelivered
-    expect(await drainQueue(amqp, COMMAND_QUEUE)).toHaveLength(0)
+  })
+
+  it('acks a command it published, so closing the bridge does not return it to the queue', async () => {
+    sendCommand(KEY, COMMAND)
+    await vi.waitFor(() => expect(received).toEqual([COMMAND]), { timeout: 10_000, interval: 100 })
+
+    // a message the bridge still holds unacked is invisible to a get, but goes back to the queue
+    // once the bridge's channel closes
+    await app!.stop()
+    app = undefined
+    try {
+      expect(await drainQueue(amqp, COMMAND_QUEUE)).toHaveLength(0)
+    } finally {
+      app = await start(0)
+    }
   })
 
   it('publishes at QoS 1 and does not retain the command', async () => {

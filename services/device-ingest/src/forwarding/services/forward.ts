@@ -11,6 +11,7 @@ const DISCOVERY_PREFIX = 'home-on/v1/discovery/'
 const TELEMETRY_PREFIX = 'home-on/v1/telemetry/'
 const CONFIRM_TIMEOUT_MS = 5000
 const MAX_UNCONFIRMED_DISCOVERIES = 100
+const MAX_IN_FLIGHT_TELEMETRY = 100
 
 type PublishOptions = Parameters<AmqpConnection['publish']>[2]
 
@@ -20,6 +21,7 @@ type PublishOptions = Parameters<AmqpConnection['publish']>[2]
  */
 export const createForwarder = (amqp: AmqpConnection, replay: Replay) => {
   let unconfirmed = 0
+  let telemetryInFlight = 0
 
   const publishDiscovery = async (routingKey: string, content: Buffer, options: PublishOptions) => {
     if (unconfirmed >= MAX_UNCONFIRMED_DISCOVERIES) {
@@ -48,14 +50,17 @@ export const createForwarder = (amqp: AmqpConnection, replay: Replay) => {
   }
 
   const publishTelemetry = async (routingKey: string, content: Buffer, options: PublishOptions) => {
-    // the library would queue the reading in memory until the reconnect
-    if (!amqp.isConnected()) {
+    // the library would queue the reading in memory until the reconnect or the unblock
+    if (!amqp.isConnected() || amqp.isBlocked() || telemetryInFlight >= MAX_IN_FLIGHT_TELEMETRY) {
       return
     }
+    telemetryInFlight += 1
     try {
       await amqp.publish(routingKey, content, options)
     } catch (e) {
       logger.warn(`Publishing telemetry ${routingKey} failed, reading dropped: ${e}`)
+    } finally {
+      telemetryInFlight -= 1
     }
   }
 

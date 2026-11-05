@@ -8,6 +8,7 @@ import { createReplay } from './services/replay.js'
 
 const DISCOVERY_TOPIC = 'home-on/v1/discovery/#'
 const TELEMETRY_TOPIC = 'home-on/v1/telemetry/#'
+const IN_FLIGHT_COMMAND_WAIT_MS = 2000
 
 /**
  * Connects both brokers, forwards device discovery and telemetry upward and commands downward. It
@@ -15,6 +16,7 @@ const TELEMETRY_TOPIC = 'home-on/v1/telemetry/#'
  */
 export const startForwarding = (amqpUrl: string) => {
   const mqtt = connectMqtt()
+  const inFlightCommands = new Set<Promise<void>>()
 
   const handleCommand = createCommandHandler(createCommandForwarder(mqtt))
 
@@ -24,11 +26,14 @@ export const startForwarding = (amqpUrl: string) => {
     onDisconnect: () => replay.suspend(),
     onUnblocked: () => replay.run(),
     onReturn: () => replay.markPending(),
-    onCommand: (delivery) => void handleCommand(delivery),
+    onCommand: (delivery) => {
+      const handling = handleCommand(delivery).finally(() => inFlightCommands.delete(handling))
+      inFlightCommands.add(handling)
+    },
   })
   const replay = createReplay({
     isAmqpConnected: () => amqp.isConnected(),
-    resubscribe: () => mqtt.subscribe(DISCOVERY_TOPIC),
+    resubscribe: () => mqtt.resubscribe(DISCOVERY_TOPIC),
   })
 
   const handleMessage = createMessageHandler(createForwarder(amqp, replay))
@@ -44,6 +49,15 @@ export const startForwarding = (amqpUrl: string) => {
     isHealthy: () => mqtt.isConnected() && amqp.isConnected(),
     stop: async () => {
       replay.stop()
+      // a command published to MQTT must be acked before its channel closes, or it is delivered again
+      await amqp.setConsumingCommands(false).catch(() => {})
+      // bounded, because a publish that MQTT never acknowledges must not block the shutdown
+      let giveUp: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        Promise.allSettled([...inFlightCommands]),
+        new Promise((resolve) => (giveUp = setTimeout(resolve, IN_FLIGHT_COMMAND_WAIT_MS))),
+      ])
+      clearTimeout(giveUp)
       await Promise.all([mqtt.disconnect(), amqp.close()])
     },
   }

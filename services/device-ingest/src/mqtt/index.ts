@@ -7,6 +7,8 @@ export type MqttConnection = {
   isConnected: () => boolean
   /** Every subscribe makes the broker send the retained messages of the topic again. */
   subscribe: (topic: string) => void
+  /** Subscribes again even to a topic already subscribed, so the broker resends its retained messages. */
+  resubscribe: (topic: string) => void
   onMessage: (listener: (topic: string, payload: Buffer) => void) => void
   onConnectionChange: (listener: (connected: boolean) => void) => void
   /** Resolves once the broker acknowledged the message (QoS 1). Commands are never retained. */
@@ -44,6 +46,16 @@ export const connectMqtt = (): MqttConnection => {
         if (error) {
           logger.error(`Subscribing to ${topic} failed: ${error}`)
         }
+      })
+    },
+    resubscribe: (topic) => {
+      // the client sends nothing for a topic it already holds, so the subscription is dropped first
+      client.unsubscribe(topic, () => {
+        client.subscribe(topic, { qos: 0 }, (error) => {
+          if (error) {
+            logger.error(`Subscribing to ${topic} again failed: ${error}`)
+          }
+        })
       })
     },
     onMessage: (listener) => {

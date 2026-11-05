@@ -51,6 +51,8 @@ const h = vi.hoisted(() => ({
   mqtt: undefined as unknown as FakeMqttClient,
   amqp: undefined as unknown as FakeAmqpConnection,
   rawChannels: [] as FakeEmitter[],
+  // how many of the next `consume` calls reject
+  failConsumes: 0,
   // what the bridge does on its AMQP channels, recorded for the command tests
   amqpCalls: undefined as unknown as AmqpCalls,
   // shared by every channel wrapper, so tests do not care which one the bridge publishes on
@@ -152,6 +154,10 @@ vi.mock('@home-on/amqp', async () => {
           calls.bindings.push({ queue, exchange, pattern })
         }),
         consume: vi.fn(async (queue: string, callback: never) => {
+          if (h.failConsumes > 0) {
+            h.failConsumes -= 1
+            throw new Error('consume failed')
+          }
           calls.consumers.push({ queue, callback, cancelled: false })
           return { consumerTag: `tag-${calls.consumers.length}` }
         }),
@@ -283,6 +289,7 @@ const discoverySubscriptions = () =>
 describe('the bridge', () => {
   beforeEach(async () => {
     h.rawChannels.length = 0
+    h.failConsumes = 0
     h.amqpCalls = {
       consumers: [],
       prefetches: [],
@@ -449,6 +456,18 @@ describe('the bridge', () => {
       await flush()
 
       expect(h.publish).not.toHaveBeenCalled()
+    })
+
+    it('drops telemetry while RabbitMQ blocks publishers, and publishes it again after', async () => {
+      // a blocked connection still counts as connected, but the library would buffer the reading
+      h.amqp.emit('blocked', 'low on memory')
+      await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+      expect(h.publish).not.toHaveBeenCalled()
+
+      h.amqp.emit('unblocked')
+      await flush()
+      await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+      expect(h.publish).toHaveBeenCalledTimes(1)
     })
 
     it('does not replay discovery because a telemetry publish failed', async () => {
@@ -746,6 +765,8 @@ describe('the bridge', () => {
       ['an extra segment', () => delivery('v1.commands.esp1.led.switch.extra', COMMAND)],
       ['an unknown version', () => delivery('v2.commands.esp1.led.switch', COMMAND)],
       ['an empty segment', () => delivery('v1.commands..led.switch', COMMAND)],
+      // a slash inside a segment would become a topic level and address another device
+      ['a slash inside a segment', () => delivery('v1.commands.a/b.switch', COMMAND, {})],
       [
         'a device header that disagrees with the key',
         () => delivery(KEY, COMMAND, { ...HEADERS, device_id: 'esp2' }),
@@ -823,6 +844,21 @@ describe('the bridge', () => {
         await flush()
 
         expect(mqttPublishes).toHaveLength(0)
+      })
+
+      it('ends up consuming after a failed attempt to start the consumer', async () => {
+        h.mqtt.setConnected(false)
+        await flush()
+        expect(activeConsumers()).toHaveLength(0)
+
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+        h.failConsumes = 1
+        h.mqtt.setConnected(true)
+        await flush()
+        // however the bridge retries, a minute is plenty
+        await vi.advanceTimersByTimeAsync(60_000)
+
+        expect(activeConsumers()).toHaveLength(1)
       })
 
       it('resumes consuming once MQTT is back', async () => {

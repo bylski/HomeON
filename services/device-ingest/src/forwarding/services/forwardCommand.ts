@@ -25,7 +25,13 @@ export const createCommandForwarder =
     const body = delivery.content.toString()
     const topic = `home-on/${delivery.routingKey.replaceAll('.', '/')}`
     const mapped = mapTopic(topic)
-    if (!mapped || mapped.prefix !== COMMANDS_PREFIX || MQTT_WILDCARDS.test(topic)) {
+    if (
+      !mapped ||
+      mapped.prefix !== COMMANDS_PREFIX ||
+      // a slash inside a segment would become a topic level and address another device
+      mapped.routingKey !== delivery.routingKey ||
+      MQTT_WILDCARDS.test(topic)
+    ) {
       logger.error(`Dead-lettering command with unmappable key ${delivery.routingKey}: ${body}`)
       delivery.deadLetter()
       return
