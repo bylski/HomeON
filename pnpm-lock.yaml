@@ -281,6 +281,63 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  services/devices:
+    dependencies:
+      '@home-on/amqp':
+        specifier: workspace:*
+        version: link:../../libs/amqp
+      '@home-on/devices-contract':
+        specifier: workspace:*
+        version: link:contract
+      '@home-on/drizzle':
+        specifier: workspace:*
+        version: link:../../libs/drizzle
+      '@home-on/generated':
+        specifier: workspace:*
+        version: link:../../generated
+      '@home-on/logger':
+        specifier: workspace:*
+        version: link:../../libs/logger
+      amqp-connection-manager:
+        specifier: ^5.0.1
+        version: 5.0.1(amqplib@2.2.1)
+      amqplib:
+        specifier: ~2.2.1
+        version: 2.2.1
+      cors:
+        specifier: ^2.8.6
+        version: 2.8.6
+      dotenv:
+        specifier: ^17.4.2
+        version: 17.4.2
+      express:
+        specifier: ^5.2.1
+        version: 5.2.1
+    devDependencies:
+      '@testcontainers/postgresql':
+        specifier: ^12.2.1
+        version: 12.2.1
+      '@types/cors':
+        specifier: ^2.8.19
+        version: 2.8.19
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
+      drizzle-kit:
+        specifier: ^1.0.0-rc.4
+        version: 1.0.0-rc.5-ab785fc
+      testcontainers:
+        specifier: ^12.2.1
+        version: 12.2.1
+      tsx:
+        specifier: ^4.23.12
+        version: 4.23.15
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+
+  services/devices/contract: {}
+
   services/frontend:
     dependencies:
       react:

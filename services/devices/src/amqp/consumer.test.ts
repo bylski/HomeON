@@ -1,0 +1,164 @@
+import type { ConsumeMessage } from 'amqplib'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { processMessage } from './consumer.js'
+
+const event = { device_id: 'kitchen', name: 'Kitchen', components: [] }
+
+const buildMessage = (body: string): ConsumeMessage =>
+  ({
+    content: Buffer.from(body),
+    fields: { routingKey: 'v1.discovery.kitchen', deliveryTag: 1, redelivered: false },
+    properties: { headers: { device_id: 'kitchen' } },
+  }) as unknown as ConsumeMessage
+
+// a stand-in for the amqplib channel that records how the message was settled
+const buildChannel = () => ({ ack: vi.fn(), nack: vi.fn(), reject: vi.fn() })
+
+/** the message was given up on for good: dead-lettered rather than requeued */
+const expectDeadLettered = (channel: ReturnType<typeof buildChannel>) => {
+  expect(channel.ack).not.toHaveBeenCalled()
+  const requeues = [
+    ...channel.nack.mock.calls.map(([, , requeue]) => requeue),
+    ...channel.reject.mock.calls.map(([, requeue]) => requeue),
+  ]
+  expect(requeues).toHaveLength(1)
+  expect(requeues[0]).toBe(false)
+}
+
+const connectionError = (code: string) => Object.assign(new Error(code), { code })
+
+describe('processMessage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('passes the parsed body to the handler and acks after it succeeds', async () => {
+    const channel = buildChannel()
+    const message = buildMessage(JSON.stringify(event))
+    const handle = vi.fn().mockResolvedValue(undefined)
+
+    await processMessage(channel as never, message, handle)
+
+    expect(handle).toHaveBeenCalledWith('v1.discovery.kitchen', event)
+    expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message)
+  })
+
+  it('does not ack before the handler has finished', async () => {
+    const channel = buildChannel()
+    let finish!: () => void
+    const handle = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
+
+    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(channel.ack).not.toHaveBeenCalled()
+
+    finish()
+    await processing
+    expect(channel.ack).toHaveBeenCalledTimes(1)
+  })
+
+  it('dead-letters a body that is not JSON without calling the handler', async () => {
+    const channel = buildChannel()
+    const handle = vi.fn()
+
+    await processMessage(channel as never, buildMessage('not json'), handle)
+
+    expect(handle).not.toHaveBeenCalled()
+    expectDeadLettered(channel)
+  })
+
+  it('dead-letters a message the database rejects without retrying it', async () => {
+    const channel = buildChannel()
+    const handle = vi.fn().mockRejectedValue(connectionError('22001'))
+
+    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    await vi.advanceTimersByTimeAsync(60_000)
+    await processing
+
+    expect(handle).toHaveBeenCalledTimes(1)
+    expectDeadLettered(channel)
+  })
+
+  describe.each([
+    ['ECONNREFUSED'],
+    ['ECONNRESET'],
+    ['ETIMEDOUT'],
+    ['57P01'],
+    ['57P02'],
+    ['57P03'],
+    ['08006'],
+    ['53300'],
+  ])('a temporary failure with code %s', (code) => {
+    it('keeps the message unacked, retries after 1 s and stores it once the handler succeeds', async () => {
+      const channel = buildChannel()
+      const handle = vi
+        .fn()
+        .mockRejectedValueOnce(connectionError(code))
+        .mockResolvedValue(undefined)
+
+      const processing = processMessage(
+        channel as never,
+        buildMessage(JSON.stringify(event)),
+        handle,
+      )
+      await vi.advanceTimersByTimeAsync(999)
+      expect(handle).toHaveBeenCalledTimes(1)
+      expect(channel.ack).not.toHaveBeenCalled()
+      expect(channel.nack).not.toHaveBeenCalled()
+      expect(channel.reject).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1)
+      await processing
+
+      expect(handle).toHaveBeenCalledTimes(2)
+      expect(channel.ack).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('recognises a temporary failure that the database layer wraps in another error', async () => {
+    const channel = buildChannel()
+    const wrapped = new Error('Failed query', { cause: connectionError('57P01') })
+    const handle = vi.fn().mockRejectedValueOnce(wrapped).mockResolvedValue(undefined)
+
+    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    await vi.advanceTimersByTimeAsync(1000)
+    await processing
+
+    expect(handle).toHaveBeenCalledTimes(2)
+    expect(channel.ack).toHaveBeenCalledTimes(1)
+  })
+
+  it('doubles the delay after every failure up to 30 s', async () => {
+    const channel = buildChannel()
+    const handle = vi.fn().mockRejectedValue(connectionError('ECONNREFUSED'))
+
+    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    await vi.advanceTimersByTimeAsync(0)
+
+    // delays between attempts: 1, 2, 4, 8, 16, then capped at 30
+    const delays = [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]
+    let attempts = 1
+    expect(handle).toHaveBeenCalledTimes(attempts)
+    for (const delay of delays) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(handle).toHaveBeenCalledTimes(attempts)
+      await vi.advanceTimersByTimeAsync(1)
+      attempts += 1
+      expect(handle).toHaveBeenCalledTimes(attempts)
+    }
+
+    // the message is still held, never acked or given up on
+    expect(channel.ack).not.toHaveBeenCalled()
+    expect(channel.nack).not.toHaveBeenCalled()
+    expect(channel.reject).not.toHaveBeenCalled()
+
+    handle.mockResolvedValue(undefined)
+    await vi.advanceTimersByTimeAsync(30_000)
+    await processing
+    expect(channel.ack).toHaveBeenCalledTimes(1)
+  })
+})

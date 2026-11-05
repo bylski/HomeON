@@ -1,0 +1,161 @@
+import {
+  connectAmqp,
+  DEAD_LETTER_EXCHANGE_NAME,
+  declareDeadLetterTopology,
+  EXCHANGE_NAME,
+} from '@home-on/amqp'
+import type { DeviceDiscoveryEvent } from '@home-on/generated/events'
+import { buildLogger } from '@home-on/logger/index'
+import type { Channel, ConsumeMessage } from 'amqplib'
+
+const logger = buildLogger('[AMQP CONSUMER]')
+
+export const DISCOVERY_QUEUE_NAME = 'devices.discovery'
+const DISCOVERY_BINDING_KEY = 'v1.discovery.#'
+
+const INITIAL_RETRY_DELAY_MS = 1000
+const MAX_RETRY_DELAY_MS = 30_000
+
+const TEMPORARY_SOCKET_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'])
+const TEMPORARY_POSTGRES_CODES = new Set(['57P01', '57P02', '57P03'])
+// node-postgres rejects with a plain error and no code when the pool has no free connection in time
+const POOL_TIMEOUT_MESSAGE = 'timeout exceeded when trying to connect'
+
+// the database layer wraps driver errors, so the code may sit anywhere down the cause chain
+const MAX_CAUSE_DEPTH = 10
+
+type MessageHandler = (routingKey: string, payload: DeviceDiscoveryEvent) => Promise<void>
+type SettleChannel = Pick<Channel, 'ack' | 'reject'>
+
+const isTemporaryError = (error: unknown): boolean => {
+  let current = error
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth += 1) {
+    const code = (current as { code?: unknown }).code
+    if (typeof code === 'string') {
+      if (
+        TEMPORARY_SOCKET_CODES.has(code) ||
+        TEMPORARY_POSTGRES_CODES.has(code) ||
+        code.startsWith('08') ||
+        code.startsWith('53')
+      ) {
+        return true
+      }
+    }
+    if (current.message.includes(POOL_TIMEOUT_MESSAGE)) {
+      return true
+    }
+    current = current.cause
+  }
+  return false
+}
+
+/** Resolves after `ms`, or early when the signal aborts, clearing the timer either way. */
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+
+const deadLetter = (channel: SettleChannel, message: ConsumeMessage, reason: string) => {
+  // the dead-letter queue is capped, so the body is also logged to keep every failure readable
+  logger.error(
+    `Dead-lettering message ${message.fields.routingKey}: ${reason}. Body: ${message.content.toString()}`,
+  )
+  channel.reject(message, false)
+}
+
+/**
+ * Handles one message and settles it. The message is acked only after the handler succeeds.
+ * A temporary failure keeps it unacked and retries with a doubling delay, so nothing is lost
+ * while Postgres restarts and the order is kept. Anything else is dead-lettered.
+ * Aborting the signal ends a retry wait and leaves the message unacked, so the broker redelivers
+ * it to the next consumer.
+ */
+export const processMessage = async (
+  channel: SettleChannel,
+  message: ConsumeMessage,
+  handle: MessageHandler,
+  signal?: AbortSignal,
+) => {
+  let payload: DeviceDiscoveryEvent
+  try {
+    payload = JSON.parse(message.content.toString())
+  } catch (error) {
+    deadLetter(channel, message, `body is not JSON (${error})`)
+    return
+  }
+
+  let delay = INITIAL_RETRY_DELAY_MS
+  for (;;) {
+    try {
+      await handle(message.fields.routingKey, payload)
+      channel.ack(message)
+      return
+    } catch (error) {
+      if (!isTemporaryError(error)) {
+        deadLetter(channel, message, `${error}`)
+        return
+      }
+      logger.warn(
+        `Temporary failure for ${message.fields.routingKey}, retrying in ${delay} ms: ${error}`,
+      )
+      await sleep(delay, signal)
+      if (signal?.aborted) {
+        return
+      }
+      delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS)
+    }
+  }
+}
+
+/**
+ * Declares the topology and consumes the discovery queue one message at a time. Resolves once
+ * the topology is declared, so the service reports healthy only when it can receive messages.
+ */
+export const startDiscoveryConsumer = async (url: string, handle: MessageHandler) => {
+  const connection = connectAmqp(url)
+  const shutdown = new AbortController()
+  const channelWrapper = connection.createChannel({
+    // runs again on every reconnect
+    setup: async (channel: Channel) => {
+      await declareDeadLetterTopology(channel)
+      // the arguments are fixed for the lifetime of the queue, see docs/conventions/amqp.md
+      await channel.assertQueue(DISCOVERY_QUEUE_NAME, {
+        durable: true,
+        arguments: { 'x-dead-letter-exchange': DEAD_LETTER_EXCHANGE_NAME },
+      })
+      await channel.bindQueue(DISCOVERY_QUEUE_NAME, EXCHANGE_NAME, DISCOVERY_BINDING_KEY)
+      // one at a time keeps the order and lets a retry hold the queue while Postgres is down
+      await channel.prefetch(1)
+      await channel.consume(DISCOVERY_QUEUE_NAME, (message) => {
+        if (!message) {
+          return
+        }
+        processMessage(channel, message, handle, shutdown.signal).catch((error) => {
+          // the channel closed while the message was held; the broker redelivers it
+          logger.error(`Could not settle message ${message.fields.routingKey}: ${error}`)
+        })
+      })
+    },
+  })
+  await channelWrapper.waitForConnect()
+
+  return {
+    stop: async () => {
+      shutdown.abort()
+      await channelWrapper.close()
+      await connection.close()
+    },
+  }
+}

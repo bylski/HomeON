@@ -1,0 +1,37 @@
+{
+  "name": "@home-on/devices",
+  "version": "1.0.0",
+  "main": "dist/src/main.js",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "npx tsx watch src/main.ts",
+    "start": "node ./dist/src/main.js",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p .",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate"
+  },
+  "license": "ISC",
+  "devDependencies": {
+    "@testcontainers/postgresql": "^12.2.1",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "drizzle-kit": "^1.0.0-rc.4",
+    "testcontainers": "^12.2.1",
+    "tsx": "^4.23.12",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@home-on/amqp": "workspace:*",
+    "@home-on/devices-contract": "workspace:*",
+    "@home-on/drizzle": "workspace:*",
+    "@home-on/generated": "workspace:*",
+    "@home-on/logger": "workspace:*",
+    "amqp-connection-manager": "^5.0.1",
+    "amqplib": "~2.2.1",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1"
+  }
+}
