@@ -42,4 +42,4 @@ The key rules:
 - `pnpm check:codegen`: verify generated files match the schemas
 - `pnpm generate-configs`: regenerate C++ and TS event types from the JSON schemas
 - `pnpm upload <env>`: build and flash firmware for a PlatformIO env
-- `services/device-ingest`: `pnpm dev` (watch mode) / `pnpm build` / `pnpm start`
+- `services/device-ingest` and `services/devices`: `pnpm dev` (watch mode) / `pnpm build` / `pnpm start`

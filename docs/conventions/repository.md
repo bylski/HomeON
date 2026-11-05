@@ -6,7 +6,7 @@ scripts/            repo tooling (e.g. generateConfigFiles: schemas -> C++ / TS)
 helpers/            helpers used by scripts
 generated/          @home-on/generated - generated TS types (never edit by hand)
 libs/<name>/        @home-on/<name> - shared TS packages (drizzle, logger, ...)
-services/<name>/    deployable services (device-ingest, frontend, ...)
+services/<name>/    deployable services (devices, frontend, ...)
 firmware/           PlatformIO project
   lib/<Name>/       reusable firmware libraries (Mqtt, WifiService, ...)
   devices/<id>/     one folder per physical device (main.cpp, config.h, discovery.h)

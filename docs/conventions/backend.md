@@ -6,7 +6,7 @@ Each service is split into feature modules (e.g. `src/discovery/`). A module has
 
 ```
 src/<module>/
-  index.ts          wiring: Express router + MQTT listeners -> handlers
+  index.ts          wiring: Express router + MQTT/AMQP listeners -> handlers
   handlers/         entry points: parse the request/event, call services, send the response
   services/         business logic (e.g. "upsert a discovered device and its components")
   repository/       all database access; returns DTOs, never raw rows
@@ -26,17 +26,22 @@ src/<module>/
   `contract/`, built with a mapper. Repositories never import handlers, services or Express.
 - These import rules are enforced by ESLint (see [tooling.md](tooling.md)).
 - Nullable database columns become optional DTO fields (`null` -> `undefined`) inside mappers.
-- Cross-cutting infrastructure (MQTT client, db instance, env config) lives at the service's
-  `src/` root (`src/mqtt/`, `src/db/`), not inside feature modules.
+- Cross-cutting infrastructure (MQTT and AMQP clients, db instance, env config) lives at the
+  service's `src/` root (`src/mqtt/`, `src/amqp/`, `src/db/`), not inside feature modules.
+- A service without a database, like the MQTT-AMQP bridge, has no `repository/` layer and no `db`.
+  Its modules go `index` -> `handlers` -> `services`, with the same rules.
+- An AMQP consumer's ack, retry and dead-lettering live in the `src/amqp/` wrapper. Handlers stay
+  plain and throw on failure; the wrapper decides whether the failure is temporary or permanent.
 
 ## Entry point
 
 A service starts in three steps, split so tests can use each one on its own:
 
 - `src/main.ts`: loads envs and calls `start()`. Nothing else imports it.
-- `src/server.ts`: `start(port)` connects MQTT, registers listeners, starts HTTP and returns
-  `stop()`.
-- `src/app.ts`: `createApp()` builds the Express app without side effects.
+- `src/server.ts`: `start(port)` connects the brokers (MQTT, AMQP), registers listeners, starts
+  HTTP and returns `stop()`.
+- `src/app.ts`: `createApp()` builds the Express app without side effects. A service with no REST
+  API beyond a health check may skip it.
 
 ## Database (Drizzle + Postgres)
 

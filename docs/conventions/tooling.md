@@ -45,6 +45,19 @@ MQTT topic structure and delivery rules, and frontend conventions (TBD).
   Claude edits, it auto-fixes and formats the file and reports remaining ESLint errors back to
   Claude, so AI-written code is fixed right away.
 
+## Local RabbitMQ
+
+Run the broker for local development with the port published on `localhost` only, the credentials
+from `.env.shared.example` and the plain image on the tag pinned in `compose.system.yml`. Use the
+same limits as `config/rabbitmq/rabbitmq.conf`. `--hostname` is fixed because the broker stores its
+data under a name derived from it.
+
+```
+docker run -d --name home-on-rabbitmq --hostname rabbitmq   -p 127.0.0.1:5672:5672   -e RABBITMQ_DEFAULT_USER=user -e RABBITMQ_DEFAULT_PASS=password   -v home-on-rabbitmq:/var/lib/rabbitmq   -v "$(pwd)/config/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-home-on.conf:ro"   rabbitmq:4.1.4-alpine
+```
+
+Replace `user` and `password` with the values in `ENV_AMQP_URL` of your `.env.shared`.
+
 ## Setup notes
 
 - ESLint lives in `libs/eslint-config` (`@home-on/eslint-config`), re-exported by the root
