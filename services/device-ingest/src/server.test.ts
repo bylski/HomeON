@@ -38,10 +38,12 @@ type AmqpCalls = {
     queue: string
     callback: (message: FakeDelivery | null) => unknown
     cancelled: boolean
+    channel: number
   }[]
   prefetches: number[]
-  queues: { name: string; options: Record<string, unknown> }[]
-  bindings: { queue: string; exchange: string; pattern: string }[]
+  // `channel` numbers the raw channels in creation order, a reconnect creates a fresh one
+  queues: { name: string; options: Record<string, unknown>; channel: number }[]
+  bindings: { queue: string; exchange: string; pattern: string; channel: number }[]
   acked: FakeDelivery[]
   // a rejection with requeue turned off is how a message reaches the queue's dead-letter exchange
   rejected: { message: FakeDelivery; requeue: boolean }[]
@@ -51,6 +53,8 @@ const h = vi.hoisted(() => ({
   mqtt: undefined as unknown as FakeMqttClient,
   amqp: undefined as unknown as FakeAmqpConnection,
   rawChannels: [] as FakeEmitter[],
+  // the setup functions of every channel wrapper, re-run on each reconnect like the library does
+  setups: [] as ((channel: unknown) => unknown)[],
   // how many of the next `consume` calls reject
   failConsumes: 0,
   // what the bridge does on its AMQP channels, recorded for the command tests
@@ -138,6 +142,7 @@ vi.mock('@home-on/amqp', async () => {
 
   const createRawChannel = () => {
     const calls = h.amqpCalls
+    const id = h.rawChannels.length
     const reject = (message: FakeDelivery, requeue = true) => {
       calls.rejected.push({ message, requeue })
     }
@@ -147,18 +152,18 @@ vi.mock('@home-on/amqp', async () => {
           calls.prefetches.push(count)
         }),
         assertQueue: vi.fn(async (name: string, options: Record<string, unknown> = {}) => {
-          calls.queues.push({ name, options })
+          calls.queues.push({ name, options, channel: id })
           return { queue: name }
         }),
         bindQueue: vi.fn(async (queue: string, exchange: string, pattern: string) => {
-          calls.bindings.push({ queue, exchange, pattern })
+          calls.bindings.push({ queue, exchange, pattern, channel: id })
         }),
         consume: vi.fn(async (queue: string, callback: never) => {
           if (h.failConsumes > 0) {
             h.failConsumes -= 1
             throw new Error('consume failed')
           }
-          calls.consumers.push({ queue, callback, cancelled: false })
+          calls.consumers.push({ queue, callback, cancelled: false, channel: id })
           return { consumerTag: `tag-${calls.consumers.length}` }
         }),
         cancel: vi.fn(async (tag: string) => {
@@ -182,7 +187,10 @@ vi.mock('@home-on/amqp', async () => {
     const wrapper = lenient(
       Object.assign(new EventEmitter(), {
         publish: (...args: unknown[]) => h.publish(...args),
-        addSetup: vi.fn(async (setup: (channel: unknown) => unknown) => setup(createRawChannel())),
+        addSetup: vi.fn(async (setup: (channel: unknown) => unknown) => {
+          h.setups.push(setup)
+          return setup(createRawChannel())
+        }),
         waitForConnect: vi.fn(async () => undefined),
         close: vi.fn(async () => undefined),
         // the library's channel wrapper can ack and cancel too
@@ -198,13 +206,16 @@ vi.mock('@home-on/amqp', async () => {
       }),
     )
     if (options?.setup) {
-      void Promise.resolve().then(() => options.setup?.(createRawChannel()))
+      const setup = options.setup
+      h.setups.push(setup)
+      void Promise.resolve().then(() => setup(createRawChannel()))
     }
     return wrapper
   }
 
   const createConnection = () => {
     let connected = false
+    let connectedBefore = false
     const emitter = new EventEmitter()
     const connection = Object.assign(emitter, {
       isConnected: () => connected,
@@ -215,7 +226,14 @@ vi.mock('@home-on/amqp', async () => {
         connected = next
         if (next) {
           emitter.emit('connect', { connection: {}, url: 'amqp://fake' })
+          // on every reconnect the library runs each wrapper's setup again on a fresh raw channel
+          if (connectedBefore) {
+            for (const setup of [...h.setups]) void Promise.resolve(setup(createRawChannel()))
+          }
+          connectedBefore = true
         } else {
+          // the channels die with the connection, and so do their consumers
+          h.amqpCalls.consumers.forEach((consumer) => (consumer.cancelled = true))
           emitter.emit('disconnect', { err: new Error('connection lost') })
         }
       },
@@ -289,6 +307,7 @@ const discoverySubscriptions = () =>
 describe('the bridge', () => {
   beforeEach(async () => {
     h.rawChannels.length = 0
+    h.setups.length = 0
     h.failConsumes = 0
     h.amqpCalls = {
       consumers: [],
@@ -719,11 +738,47 @@ describe('the bridge', () => {
           arguments: { 'x-message-ttl': 30_000, 'x-dead-letter-exchange': 'home-on.dead-letter' },
         })
       }
-      expect(h.amqpCalls.bindings).toContainEqual({
-        queue: COMMAND_QUEUE,
-        exchange: 'home-on',
-        pattern: 'v1.commands.#',
+      expect(h.amqpCalls.bindings).toContainEqual(
+        expect.objectContaining({
+          queue: COMMAND_QUEUE,
+          exchange: 'home-on',
+          pattern: 'v1.commands.#',
+        }),
+      )
+    })
+
+    it('declares the queue and its binding again on the fresh channel after AMQP reconnects', async () => {
+      const firstNewChannel = h.rawChannels.length
+
+      h.amqp.setConnected(false)
+      h.amqp.setConnected(true)
+      await flush()
+
+      const declared = h.amqpCalls.queues.filter(
+        (queue) => queue.name === COMMAND_QUEUE && queue.channel >= firstNewChannel,
+      )
+      expect(declared.length).toBeGreaterThan(0)
+      expect(declared[0].options).toMatchObject({
+        durable: true,
+        arguments: { 'x-message-ttl': 30_000, 'x-dead-letter-exchange': 'home-on.dead-letter' },
       })
+      expect(
+        h.amqpCalls.bindings.filter(
+          (binding) => binding.queue === COMMAND_QUEUE && binding.channel >= firstNewChannel,
+        ),
+      ).not.toHaveLength(0)
+    })
+
+    it('runs exactly one consumer, on the fresh channel, when AMQP reconnects while MQTT is up', async () => {
+      const firstNewChannel = h.rawChannels.length
+
+      h.amqp.setConnected(false)
+      h.amqp.setConnected(true)
+      await flush()
+
+      const active = activeConsumers()
+      expect(active).toHaveLength(1)
+      expect(active[0].channel).toBeGreaterThanOrEqual(firstNewChannel)
     })
 
     it('consumes its queue with a prefetch of 1', () => {

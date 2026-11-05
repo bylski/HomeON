@@ -12,7 +12,7 @@ import {
   it,
   vi,
 } from 'vitest'
-import { createVirtualDevice, firmwareDiscovery } from '../../../../libs/virtual-device/index.js'
+import { createVirtualDevice, firmwareDiscovery } from '@home-on/virtual-device'
 import { start } from '../../src/server.js'
 import {
   COMMAND_QUEUE,

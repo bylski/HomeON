@@ -1,5 +1,6 @@
 import { connectBridgeAmqp } from '../amqp/index.js'
 import { connectMqtt } from '../mqtt/index.js'
+import { createAmqpConnectionHandler } from './handlers/handleAmqpConnection.js'
 import { createCommandHandler } from './handlers/handleCommand.js'
 import { createMessageHandler } from './handlers/handleMessage.js'
 import { createForwarder } from './services/forward.js'
@@ -22,10 +23,10 @@ export const startForwarding = (amqpUrl: string) => {
 
   // the AMQP listeners and the replay need each other, so the listeners look the replay up late
   const amqp = connectBridgeAmqp(amqpUrl, {
-    onConnect: () => replay.run(),
-    onDisconnect: () => replay.suspend(),
-    onUnblocked: () => replay.run(),
-    onReturn: () => replay.markPending(),
+    onConnect: () => connectionHandler.connected(),
+    onDisconnect: () => connectionHandler.disconnected(),
+    onUnblocked: () => connectionHandler.unblocked(),
+    onReturn: () => connectionHandler.returned(),
     onCommand: (delivery) => {
       const handling = handleCommand(delivery).finally(() => inFlightCommands.delete(handling))
       inFlightCommands.add(handling)
@@ -35,6 +36,7 @@ export const startForwarding = (amqpUrl: string) => {
     isAmqpConnected: () => amqp.isConnected(),
     resubscribe: () => mqtt.resubscribe(DISCOVERY_TOPIC),
   })
+  const connectionHandler = createAmqpConnectionHandler(replay)
 
   const handleMessage = createMessageHandler(createForwarder(amqp, replay))
   mqtt.onMessage((topic, payload) => void handleMessage(topic, payload))

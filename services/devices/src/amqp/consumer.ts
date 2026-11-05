@@ -16,10 +16,18 @@ const DISCOVERY_BINDING_KEY = 'v1.discovery.#'
 const INITIAL_RETRY_DELAY_MS = 1000
 const MAX_RETRY_DELAY_MS = 30_000
 
-const TEMPORARY_SOCKET_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'])
+const TEMPORARY_SOCKET_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+])
 const TEMPORARY_POSTGRES_CODES = new Set(['57P01', '57P02', '57P03'])
 // node-postgres rejects with a plain error and no code when the pool has no free connection in time
 const POOL_TIMEOUT_MESSAGE = 'timeout exceeded when trying to connect'
+// node-postgres also drops an established connection with a plain error and no code
+const CONNECTION_TERMINATED_MESSAGE = 'Connection terminated unexpectedly'
 
 // the database layer wraps driver errors, so the code may sit anywhere down the cause chain
 const MAX_CAUSE_DEPTH = 10
@@ -41,7 +49,10 @@ const isTemporaryError = (error: unknown): boolean => {
         return true
       }
     }
-    if (current.message.includes(POOL_TIMEOUT_MESSAGE)) {
+    if (
+      current.message.includes(POOL_TIMEOUT_MESSAGE) ||
+      current.message.includes(CONNECTION_TERMINATED_MESSAGE)
+    ) {
       return true
     }
     current = current.cause
@@ -119,8 +130,6 @@ const retryUntilSettled = async (
   for (;;) {
     try {
       await handle(message.fields.routingKey, payload)
-      channel.ack(message)
-      return
     } catch (error) {
       if (!isTemporaryError(error)) {
         deadLetter(channel, message, `${error}`)
@@ -134,7 +143,11 @@ const retryUntilSettled = async (
         return
       }
       delay = Math.min(delay * 2, MAX_RETRY_DELAY_MS)
+      continue
     }
+    // outside the try, so a failed ack (closed channel) is not mistaken for a handler failure
+    channel.ack(message)
+    return
   }
 }
 

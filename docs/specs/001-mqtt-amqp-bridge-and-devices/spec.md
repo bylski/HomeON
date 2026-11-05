@@ -351,6 +351,13 @@ services.
 
 Why: accepted the recommendation.
 
+**Addendum (review round 2): errors from a missing Postgres container.** The temporary set also
+includes `ENOTFOUND` and `EAI_AGAIN` (Docker DNS cannot resolve the database host while its
+container is stopped or recreated) and node-postgres's "Connection terminated unexpectedly" (the
+server died mid-query, with no code). Without them, a Postgres restart would dead-letter the
+discovery in hand. A wrong database host in config then retries forever, logging the error on
+every attempt. Decided by Patryk Przybylski, accepting the recommendation.
+
 ### D-9 · Database for `devices` — **A new `devices` database** · decided by Patryk Przybylski
 
 | Option                                                              | For                                                                                                                            | Against                                                                                                                                     |
@@ -479,6 +486,12 @@ Why: accepted the recommendation.
   (the example service name), the service commands line in `CLAUDE.md`, and the DTO import in
   `tests/system/stack.system.test.ts`. A new `docs/conventions/amqp.md` holds the D-2 contract and
   the delivery rules, as `mqtt.md` does for MQTT.
+
+- **Telemetry in flight.** The bridge drops a telemetry reading while RabbitMQ blocks publishers,
+  or once 100 telemetry publishes are waiting. Without a cap, a blocked but connected broker would
+  let readings pile up in Node memory, which D-7 A rules out.
+- **Shutdown wait.** On `stop()` the bridge cancels its command consumer and waits up to 2 s for a
+  command in flight to be acked or requeued. A hung MQTT publish therefore cannot block shutdown.
 
 ## Acceptance criteria
 

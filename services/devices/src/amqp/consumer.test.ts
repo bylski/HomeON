@@ -2,6 +2,9 @@ import type { ConsumeMessage } from 'amqplib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { processMessage } from './consumer.js'
 
+const logger = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
+vi.mock('@home-on/logger/index', () => ({ buildLogger: () => logger }))
+
 const event = { device_id: 'kitchen', name: 'Kitchen', components: [] }
 
 const buildMessage = (body: string): ConsumeMessage =>
@@ -92,6 +95,8 @@ describe('processMessage', () => {
     ['57P03'],
     ['08006'],
     ['53300'],
+    ['ENOTFOUND'],
+    ['EAI_AGAIN'],
   ])('a temporary failure with code %s', (code) => {
     it('keeps the message unacked, retries after 1 s and stores it once the handler succeeds', async () => {
       const channel = buildChannel()
@@ -117,6 +122,45 @@ describe('processMessage', () => {
       expect(handle).toHaveBeenCalledTimes(2)
       expect(channel.ack).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it('retries a connection that the pool reports terminated, which carries no code', async () => {
+    const channel = buildChannel()
+    const handle = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
+      .mockResolvedValue(undefined)
+
+    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(handle).toHaveBeenCalledTimes(1)
+    expect(channel.reject).not.toHaveBeenCalled()
+    expect(channel.nack).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    await processing
+
+    expect(handle).toHaveBeenCalledTimes(2)
+    expect(channel.ack).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not dead-letter a stored message when the ack fails because the channel closed', async () => {
+    const channel = buildChannel()
+    channel.ack.mockImplementation(() => {
+      throw new Error('Channel closed')
+    })
+    const handle = vi.fn().mockResolvedValue(undefined)
+    logger.error.mockClear()
+
+    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    // whether the failure surfaces to the caller is the implementation's choice
+    await processing.catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(channel.reject).not.toHaveBeenCalled()
+    expect(channel.nack).not.toHaveBeenCalled()
+    const logged = [...logger.error.mock.calls, ...logger.warn.mock.calls].flat().join('\n')
+    expect(logged).not.toContain('Dead-lettering')
   })
 
   it('recognises a temporary failure that the database layer wraps in another error', async () => {
