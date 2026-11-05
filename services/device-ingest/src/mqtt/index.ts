@@ -1,49 +1,21 @@
 import * as mqtt from 'mqtt'
-import type { TopicPayload, TopicPrefix } from '../../contract/events.js'
-import { TOPIC_PREFIXES } from '@home-on/generated/events'
-import { getTopicWildcardVariations } from './helpers.js'
-import { validateBaseTopicEvent } from '../../contract/validation.js'
 import { buildLogger } from '@home-on/logger/index'
-
-type OnEventCallback<TPrefix extends TopicPrefix> = (
-  topic: string,
-  payload: TopicPayload<TPrefix>,
-) => void | Promise<void>
-
-/** callbacks of all prefixes share one map, so their payload types are erased to the union */
-type StoredCallback = OnEventCallback<TopicPrefix>
-
-type DeliveryRule = { qos: 0 | 1; retain: boolean }
-
-/** see docs/conventions/mqtt.md (delivery rules) - commands use QoS 1, so they must be idempotent */
-const DELIVERY_RULES = {
-  'home-on/v1/discovery/': { qos: 0, retain: true },
-  'home-on/v1/telemetry/': { qos: 0, retain: false },
-  'home-on/v1/commands/': { qos: 1, retain: false },
-} as const satisfies Record<TopicPrefix, DeliveryRule>
-
-let client: mqtt.MqttClient
-const subscriptionsWithCallbacks: Map<string, StoredCallback[]> = new Map()
 
 const logger = buildLogger('[MQTT]')
 
-const runCallback = async (
-  callback: StoredCallback,
-  topic: string,
-  payload: TopicPayload<TopicPrefix>,
-) => {
-  try {
-    await callback(topic, payload)
-  } catch (e) {
-    logger.error(`Error while handling message for topic ${topic}: ${e}`)
-  }
+export type MqttConnection = {
+  isConnected: () => boolean
+  /** Every subscribe makes the broker send the retained messages of the topic again. */
+  subscribe: (topic: string) => void
+  onMessage: (listener: (topic: string, payload: Buffer) => void) => void
+  disconnect: () => Promise<void>
 }
 
-export const setup = () => {
+export const connectMqtt = (): MqttConnection => {
   const host = process.env.ENV_MQTT_HOST
   const port = +(process.env.ENV_MQTT_PORT ?? '')
 
-  client = mqtt.connect({
+  const client = mqtt.connect({
     host,
     username: process.env.ENV_MQTT_USERNAME,
     password: process.env.ENV_MQTT_PASSWORD,
@@ -54,95 +26,28 @@ export const setup = () => {
   client.on('connect', () => {
     logger.info(`Successfully connected to MQTT client ${host} on port ${port}`)
   })
-
-  client.on('disconnect', () => {
-    logger.info(`Connection terminated for MQTT client ${host}, port ${port}`)
+  client.on('close', () => {
+    logger.info(`Connection closed for MQTT client ${host}, port ${port}`)
   })
-
-  client.on('message', (topic, buffer) => {
-    // we want to only allow handling of topic with supported prefixes\
-    const supportedPrefix = TOPIC_PREFIXES.find((prefix) => topic.startsWith(prefix))
-    if (!supportedPrefix) {
-      logger.error(`Received message under unsupported topic: ${topic} - message not handled.`)
-      return
-    }
-    const topicPrefix = topic.substring(0, supportedPrefix.length) as TopicPrefix
-
-    // message parsing with validation
-    let eventPayload
-    try {
-      eventPayload = JSON.parse(buffer.toString())
-    } catch (e) {
-      logger.error(`Error during parsing message buffer for topic ${topic}, error: ${e}`)
-      return
-    }
-    let validPayload
-    try {
-      validPayload = validateBaseTopicEvent(topicPrefix, eventPayload)
-    } catch (e) {
-      logger.error(`Invalid payload for topic ${topic} - message not handled, error: ${e}`)
-      return
-    }
-
-    const possiblySubscribedTopics: string[] = [
-      topic,
-      ...getTopicWildcardVariations(topicPrefix, topic),
-    ]
-
-    for (const topicToCheck of possiblySubscribedTopics) {
-      if (!subscriptionsWithCallbacks.has(topicToCheck)) {
-        // no handlers
-        continue
-      }
-      // if topic structure has registrated callbacks - call them
-      for (const callback of subscriptionsWithCallbacks.get(topicToCheck) ?? []) {
-        void runCallback(callback, topic, validPayload)
-      }
-    }
-  })
-
   client.on('error', (error) => {
-    if (error instanceof mqtt.ErrorWithReasonCode) {
-      logger.info(`Topic failed with error: ${JSON.stringify(error, null, 2)}`)
-    }
+    logger.error(`MQTT client error: ${error}`)
   })
-}
 
-/** Closes the broker connection and forgets all subscriptions, so `setup()` can run again. */
-export const disconnect = async () => {
-  subscriptionsWithCallbacks.clear()
-  await client?.endAsync()
-}
-
-export const onEvent = <TPrefix extends TopicPrefix>(
-  topicPrefix: TPrefix,
-  topicSuffix: string,
-  callback: OnEventCallback<TPrefix>,
-) => {
-  if (topicPrefix.includes('+') || topicSuffix.includes('+')) {
-    logger.error(`'+' Wildcard is not supported for topics`)
-    return
-  }
-
-  const topic = topicPrefix + topicSuffix
-
-  if (!subscriptionsWithCallbacks.has(topic)) {
-    client.subscribe(topic, { qos: DELIVERY_RULES[topicPrefix].qos })
-  }
-  // add new callback corresponding to the topic
-  const currentCallbacks = subscriptionsWithCallbacks.get(topic) ?? []
-  subscriptionsWithCallbacks.set(topic, [...currentCallbacks, callback as StoredCallback])
-}
-
-/** Publishes event under `topicPrefix + topicSuffix` with the delivery rules of its event type. */
-export const publish = <TPrefix extends TopicPrefix>(
-  topicPrefix: TPrefix,
-  topicSuffix: string,
-  payload: TopicPayload<TPrefix>,
-) => {
-  try {
-    client.publish(topicPrefix + topicSuffix, JSON.stringify(payload), DELIVERY_RULES[topicPrefix])
-  } catch (e) {
-    logger.error(`Error during publishing: ${e}`)
+  return {
+    isConnected: () => client.connected,
+    subscribe: (topic) => {
+      // QoS 0 matches how devices publish discovery and telemetry (docs/conventions/mqtt.md)
+      client.subscribe(topic, { qos: 0 }, (error) => {
+        if (error) {
+          logger.error(`Subscribing to ${topic} failed: ${error}`)
+        }
+      })
+    },
+    onMessage: (listener) => {
+      client.on('message', (topic, payload) => listener(topic, payload))
+    },
+    disconnect: async () => {
+      await client.endAsync()
+    },
   }
 }

@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks'
 import { createVirtualDevice, firmwareDiscovery, type VirtualDevice } from '@home-on/virtual-device'
 import { afterEach, describe, expect, inject, it, vi } from 'vitest'
-import type { FullDeviceDTO } from '../../services/device-ingest/contract/devices.js'
+import type { FullDeviceDTO } from '@home-on/devices-contract/devices'
 
 // only what the in-process integration tests can't cover: the shipped images and compose wiring,
 // and requirements measured on the running system (docs/conventions/testing.md)

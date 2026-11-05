@@ -1,30 +1,50 @@
-# system test stack: compose.yml plus the infrastructure device-ingest needs, with test
+# system test stack: compose.yml plus the infrastructure the services need, with test
 # credentials. Started by the system tests under its own project name, on host ports docker picks
 # freely (the tests look them up), so it never clashes with the dev stack or anything else.
 services:
   device-ingest:
-    # migrations are applied here only; production deployments run `pnpm db:migrate` themselves
+    environment:
+      APP_PORT: 3000
+      ENV_MQTT_HOST: mosquitto
+      ENV_MQTT_PORT: 1883
+      ENV_MQTT_USERNAME: test
+      ENV_MQTT_PASSWORD: test
+      ENV_AMQP_URL: amqp://test:test@rabbitmq:5672
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://localhost:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 2s
+      retries: 30
+
+  devices:
+    # migrations are applied here only; production deployments run the migration themselves
     command:
       - sh
       - -c
-      - cd services/device-ingest && node_modules/.bin/drizzle-kit migrate && node dist/src/main.js
+      - cd services/devices && node_modules/.bin/drizzle-kit migrate && node dist/src/main.js
     environment:
       APP_PORT: 3000
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      ENV_MQTT_HOST: mosquitto
-      ENV_MQTT_PORT: 1883
-      ENV_MQTT_USERNAME: test
-      ENV_MQTT_PASSWORD: test
+      POSTGRES_DB: devices
+      ENV_AMQP_URL: amqp://test:test@rabbitmq:5672
     ports: !override
       - '3000'
     depends_on:
       postgres:
         condition: service_healthy
-      mosquitto:
-        condition: service_started
+      rabbitmq:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -39,9 +59,9 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: device-ingest
+      POSTGRES_DB: devices
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U postgres -d device-ingest']
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d devices']
       interval: 1s
       retries: 30
 
