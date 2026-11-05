@@ -1,0 +1,23 @@
+{
+  "name": "@home-on/amqp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared AMQP names, dead-letter topology and connection helper.",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@home-on/logger": "workspace:*",
+    "amqp-connection-manager": "^5.0.1",
+    "amqplib": "~2.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.5"
+  }
+}

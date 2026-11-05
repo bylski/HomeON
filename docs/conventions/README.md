@@ -8,6 +8,7 @@ documents win and the code should be fixed.
 | [repository.md](repository.md)                     | monorepo layout, workspaces, where shared code goes          |
 | [contracts.md](contracts.md)                       | JSON schemas as single source of truth, codegen, zod, DTOs   |
 | [mqtt.md](mqtt.md)                                 | topic structure, versioning, QoS and retain rules            |
+| [amqp.md](amqp.md)                                 | AMQP exchange, routing keys, headers, dead letters, delivery |
 | [typescript.md](typescript.md)                     | TS style rules, naming, environment variables                |
 | [backend.md](backend.md)                           | service module layers, Drizzle and database rules            |
 | [comments-and-logging.md](comments-and-logging.md) | comment style, `fixme` markers, logger usage                 |

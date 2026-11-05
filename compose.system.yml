@@ -51,3 +51,22 @@ services:
       - ./tests/system/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     ports:
       - '1883'
+
+  rabbitmq:
+    image: rabbitmq:4.1.4-alpine
+    # the broker keeps its data under a directory named after the hostname
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: test
+      RABBITMQ_DEFAULT_PASS: test
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./config/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-home-on.conf:ro
+    mem_limit: 384m
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 2s
+      retries: 30
+
+volumes:
+  rabbitmq-data:
