@@ -16,6 +16,8 @@ type FakeEmitter = {
 
 type FakeMqttClient = FakeEmitter & {
   connected: boolean
+  publish: Fn
+  publishAsync: Fn
   subscribed: string[]
   setConnected: (connected: boolean) => void
 }
@@ -25,10 +27,32 @@ type FakeAmqpConnection = FakeEmitter & {
   isConnected: () => boolean
 }
 
+type FakeDelivery = {
+  content: Buffer
+  fields: { routingKey: string; exchange: string; deliveryTag: number; redelivered: boolean }
+  properties: { headers: Record<string, unknown> }
+}
+
+type AmqpCalls = {
+  consumers: {
+    queue: string
+    callback: (message: FakeDelivery | null) => unknown
+    cancelled: boolean
+  }[]
+  prefetches: number[]
+  queues: { name: string; options: Record<string, unknown> }[]
+  bindings: { queue: string; exchange: string; pattern: string }[]
+  acked: FakeDelivery[]
+  // a rejection with requeue turned off is how a message reaches the queue's dead-letter exchange
+  rejected: { message: FakeDelivery; requeue: boolean }[]
+}
+
 const h = vi.hoisted(() => ({
   mqtt: undefined as unknown as FakeMqttClient,
   amqp: undefined as unknown as FakeAmqpConnection,
   rawChannels: [] as FakeEmitter[],
+  // what the bridge does on its AMQP channels, recorded for the command tests
+  amqpCalls: undefined as unknown as AmqpCalls,
   // shared by every channel wrapper, so tests do not care which one the bridge publishes on
   publish: undefined as unknown as ReturnType<typeof vi.fn<(...args: unknown[]) => unknown>>,
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -111,7 +135,39 @@ vi.mock('@home-on/amqp', async () => {
   const { EventEmitter } = await import('node:events')
 
   const createRawChannel = () => {
-    const channel = lenient(new EventEmitter())
+    const calls = h.amqpCalls
+    const reject = (message: FakeDelivery, requeue = true) => {
+      calls.rejected.push({ message, requeue })
+    }
+    const channel = lenient(
+      Object.assign(new EventEmitter(), {
+        prefetch: vi.fn(async (count: number) => {
+          calls.prefetches.push(count)
+        }),
+        assertQueue: vi.fn(async (name: string, options: Record<string, unknown> = {}) => {
+          calls.queues.push({ name, options })
+          return { queue: name }
+        }),
+        bindQueue: vi.fn(async (queue: string, exchange: string, pattern: string) => {
+          calls.bindings.push({ queue, exchange, pattern })
+        }),
+        consume: vi.fn(async (queue: string, callback: never) => {
+          calls.consumers.push({ queue, callback, cancelled: false })
+          return { consumerTag: `tag-${calls.consumers.length}` }
+        }),
+        cancel: vi.fn(async (tag: string) => {
+          const consumer = calls.consumers[Number(tag.replace('tag-', '')) - 1]
+          if (consumer) consumer.cancelled = true
+        }),
+        ack: vi.fn((message: FakeDelivery) => {
+          calls.acked.push(message)
+        }),
+        nack: vi.fn((message: FakeDelivery, _allUpTo?: boolean, requeue = true) =>
+          reject(message, requeue),
+        ),
+        reject: vi.fn(reject),
+      }),
+    )
     h.rawChannels.push(channel as unknown as FakeEmitter)
     return channel
   }
@@ -123,6 +179,16 @@ vi.mock('@home-on/amqp', async () => {
         addSetup: vi.fn(async (setup: (channel: unknown) => unknown) => setup(createRawChannel())),
         waitForConnect: vi.fn(async () => undefined),
         close: vi.fn(async () => undefined),
+        // the library's channel wrapper can ack and cancel too
+        ack: vi.fn((message: FakeDelivery) => {
+          h.amqpCalls.acked.push(message)
+        }),
+        nack: vi.fn((message: FakeDelivery, _allUpTo?: boolean, requeue = true) => {
+          h.amqpCalls.rejected.push({ message, requeue })
+        }),
+        cancelAll: vi.fn(async () => {
+          h.amqpCalls.consumers.forEach((consumer) => (consumer.cancelled = true))
+        }),
       }),
     )
     if (options?.setup) {
@@ -217,6 +283,14 @@ const discoverySubscriptions = () =>
 describe('the bridge', () => {
   beforeEach(async () => {
     h.rawChannels.length = 0
+    h.amqpCalls = {
+      consumers: [],
+      prefetches: [],
+      queues: [],
+      bindings: [],
+      acked: [],
+      rejected: [],
+    }
     h.publish = vi.fn(async () => true)
     Object.assign(process.env, {
       ENV_AMQP_URL: 'amqp://fake',
@@ -537,6 +611,230 @@ describe('the bridge', () => {
 
       expect(h.publish).toHaveBeenCalledTimes(100)
       expect(discoverySubscriptions().length).toBeGreaterThan(before)
+    })
+  })
+
+  describe('commands from RabbitMQ', () => {
+    const COMMAND_QUEUE = 'device-ingest.commands'
+    const KEY = 'v1.commands.esp1.led.switch'
+    const TOPIC = 'home-on/v1/commands/esp1/led/switch'
+    const HEADERS = { device_id: 'esp1', component_id: 'led', command: 'switch' }
+
+    type MqttPublish = {
+      topic: string
+      body: unknown
+      options: Record<string, unknown>
+      finish: () => void
+    }
+    let mqttPublishes: MqttPublish[]
+    let deliveryTag = 0
+
+    const activeConsumers = () =>
+      h.amqpCalls.consumers.filter(
+        (consumer) => consumer.queue === COMMAND_QUEUE && !consumer.cancelled,
+      )
+
+    const delivery = (
+      routingKey: string,
+      content: unknown,
+      headers: Record<string, unknown> = HEADERS,
+    ): FakeDelivery => ({
+      content: Buffer.from(typeof content === 'string' ? content : JSON.stringify(content)),
+      fields: { routingKey, exchange: 'home-on', deliveryTag: ++deliveryTag, redelivered: false },
+      properties: { headers },
+    })
+
+    /** hands a message to the bridge's command consumer, as RabbitMQ would */
+    const deliver = async (message: FakeDelivery) => {
+      const consumer = activeConsumers().at(-1)
+      expect(consumer, 'the bridge has no active command consumer').toBeDefined()
+      void consumer!.callback(message)
+      await flush()
+    }
+
+    const isAcked = (message: FakeDelivery) => h.amqpCalls.acked.includes(message)
+    // rejecting without requeue sends it to the queue's dead-letter exchange; publishing there
+    // itself and acking is the other way to the same result
+    const isDeadLettered = (message: FakeDelivery) =>
+      h.amqpCalls.rejected.some((entry) => entry.message === message && !entry.requeue) ||
+      (isAcked(message) && published().some((entry) => entry.exchange === 'home-on.dead-letter'))
+
+    const finishAll = async () => {
+      mqttPublishes.forEach((entry) => entry.finish())
+      await flush()
+    }
+
+    beforeEach(async () => {
+      mqttPublishes = []
+      // MQTT publishes stay incomplete until a test finishes them, so the moment of the ack shows
+      const record = (topic: string, payload: unknown, options: unknown, done: () => void) => {
+        mqttPublishes.push({
+          topic,
+          body: bodyOf(payload),
+          options: (typeof options === 'object' && options ? options : {}) as Record<
+            string,
+            unknown
+          >,
+          finish: done,
+        })
+      }
+      h.mqtt.publish = vi.fn((topic: string, payload: unknown, ...rest: unknown[]) => {
+        const callback = rest.find((item) => typeof item === 'function') as
+          ((err?: Error | null) => void) | undefined
+        record(topic, payload, rest[0], () => callback?.(null))
+        return h.mqtt
+      }) as never
+      h.mqtt.publishAsync = vi.fn(
+        (topic: string, payload: unknown, options?: unknown) =>
+          new Promise<void>((resolve) => record(topic, payload, options, resolve)),
+      ) as never
+      await flush()
+    })
+
+    it('declares its durable queue with the TTL and the dead-letter exchange on every connect', () => {
+      const declared = h.amqpCalls.queues.filter((queue) => queue.name === COMMAND_QUEUE)
+      expect(declared.length).toBeGreaterThan(0)
+      for (const { options } of declared) {
+        expect(options).toMatchObject({
+          durable: true,
+          arguments: { 'x-message-ttl': 30_000, 'x-dead-letter-exchange': 'home-on.dead-letter' },
+        })
+      }
+      expect(h.amqpCalls.bindings).toContainEqual({
+        queue: COMMAND_QUEUE,
+        exchange: 'home-on',
+        pattern: 'v1.commands.#',
+      })
+    })
+
+    it('consumes its queue with a prefetch of 1', () => {
+      expect(activeConsumers()).toHaveLength(1)
+      expect(h.amqpCalls.prefetches).toContain(1)
+    })
+
+    it('publishes a command to the topic built from the routing key, at QoS 1 without retain', async () => {
+      const command: ComponentCommandEvent = { timestamp: 5, command: 'switch', value: 'ON' }
+      await deliver(delivery(KEY, command))
+
+      expect(mqttPublishes).toHaveLength(1)
+      expect(mqttPublishes[0].topic).toBe(TOPIC)
+      expect(mqttPublishes[0].body).toEqual(command)
+      expect(mqttPublishes[0].options.qos).toBe(1)
+      expect(mqttPublishes[0].options.retain).toBeFalsy()
+    })
+
+    it('acks a command only after its MQTT publish has completed', async () => {
+      const message = delivery(KEY, COMMAND)
+      await deliver(message)
+      expect(mqttPublishes).toHaveLength(1)
+      expect(isAcked(message)).toBe(false)
+
+      await finishAll()
+
+      expect(isAcked(message)).toBe(true)
+      expect(isDeadLettered(message)).toBe(false)
+    })
+
+    it('forwards a command that carries no value', async () => {
+      await deliver(delivery(KEY, { timestamp: 5, command: 'toggle' }))
+      expect(mqttPublishes).toHaveLength(1)
+    })
+
+    const unacceptable: [string, () => FakeDelivery][] = [
+      ['an unknown event segment', () => delivery('v1.telemetry.esp1.led.switch', COMMAND)],
+      ['a missing command segment', () => delivery('v1.commands.esp1.led', COMMAND)],
+      ['an extra segment', () => delivery('v1.commands.esp1.led.switch.extra', COMMAND)],
+      ['an unknown version', () => delivery('v2.commands.esp1.led.switch', COMMAND)],
+      ['an empty segment', () => delivery('v1.commands..led.switch', COMMAND)],
+      [
+        'a device header that disagrees with the key',
+        () => delivery(KEY, COMMAND, { ...HEADERS, device_id: 'esp2' }),
+      ],
+      [
+        'a component header that disagrees with the key',
+        () => delivery(KEY, COMMAND, { ...HEADERS, component_id: 'fan' }),
+      ],
+      [
+        'a command header that disagrees with the key',
+        () => delivery(KEY, COMMAND, { ...HEADERS, command: 'dim' }),
+      ],
+      ['a body that is not JSON', () => delivery(KEY, 'definitely not json')],
+      ['a body without required fields', () => delivery(KEY, { value: 'ON' })],
+      ['a body with an unknown field', () => delivery(KEY, { ...COMMAND, surprise: true })],
+    ]
+
+    it.each(unacceptable)(
+      'dead-letters a command with %s and publishes nothing',
+      async (_what, build) => {
+        const message = build()
+        await deliver(message)
+        await finishAll()
+
+        expect(mqttPublishes).toHaveLength(0)
+        expect(isDeadLettered(message)).toBe(true)
+      },
+    )
+
+    it('logs the body of a command it dead-letters', async () => {
+      await deliver(delivery(KEY, { timestamp: 5, value: 'UNIQUE_BODY_MARKER' }))
+
+      const logged = [...h.logger.error.mock.calls, ...h.logger.warn.mock.calls]
+        .flat()
+        .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg)))
+        .join('\n')
+      expect(logged).toContain('UNIQUE_BODY_MARKER')
+    })
+
+    it('keeps handling commands after it dead-lettered one', async () => {
+      await deliver(delivery(KEY, 'not json'))
+      await deliver(delivery(KEY, COMMAND))
+
+      expect(mqttPublishes).toHaveLength(1)
+    })
+
+    describe('while MQTT is disconnected', () => {
+      it('cancels the command consumer', async () => {
+        expect(activeConsumers()).toHaveLength(1)
+
+        h.mqtt.setConnected(false)
+        await flush()
+
+        expect(activeConsumers()).toHaveLength(0)
+      })
+
+      it('does not start a consumer when AMQP reconnects', async () => {
+        expect(activeConsumers()).toHaveLength(1)
+        h.mqtt.setConnected(false)
+        await flush()
+
+        h.amqp.setConnected(false)
+        h.amqp.setConnected(true)
+        await flush()
+
+        expect(activeConsumers()).toHaveLength(0)
+      })
+
+      it('publishes no command that still arrives', async () => {
+        const consumer = activeConsumers().at(-1)!
+        h.mqtt.setConnected(false)
+        await flush()
+
+        void consumer.callback(delivery(KEY, COMMAND))
+        await flush()
+
+        expect(mqttPublishes).toHaveLength(0)
+      })
+
+      it('resumes consuming once MQTT is back', async () => {
+        h.mqtt.setConnected(false)
+        await flush()
+        h.mqtt.setConnected(true)
+        await flush()
+
+        expect(activeConsumers()).toHaveLength(1)
+        await deliver(delivery(KEY, COMMAND))
+        expect(mqttPublishes).toHaveLength(1)
+      })
     })
   })
 

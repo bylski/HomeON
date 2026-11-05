@@ -8,6 +8,9 @@ export type MqttConnection = {
   /** Every subscribe makes the broker send the retained messages of the topic again. */
   subscribe: (topic: string) => void
   onMessage: (listener: (topic: string, payload: Buffer) => void) => void
+  onConnectionChange: (listener: (connected: boolean) => void) => void
+  /** Resolves once the broker acknowledged the message (QoS 1). Commands are never retained. */
+  publishCommand: (topic: string, payload: Buffer) => Promise<void>
   disconnect: () => Promise<void>
 }
 
@@ -45,6 +48,13 @@ export const connectMqtt = (): MqttConnection => {
     },
     onMessage: (listener) => {
       client.on('message', (topic, payload) => listener(topic, payload))
+    },
+    onConnectionChange: (listener) => {
+      client.on('connect', () => listener(true))
+      client.on('close', () => listener(false))
+    },
+    publishCommand: async (topic, payload) => {
+      await client.publishAsync(topic, payload, { qos: 1, retain: false })
     },
     disconnect: async () => {
       await client.endAsync()
