@@ -151,8 +151,10 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
         },
       })
       await rawChannel.bindQueue(COMMAND_QUEUE, EXCHANGE_NAME, COMMAND_BINDING)
-      // one command at a time reaches MQTT
-      await rawChannel.prefetch(1)
+      // one command at a time reaches MQTT. The limit covers the whole channel (global), because a
+      // command still waiting for its MQTT ack stays unacked when the consumer is cancelled, and a
+      // per-consumer limit would let the next consumer take a second one
+      await rawChannel.prefetch(1, true)
       commandChannel = rawChannel
       consumerTag = undefined
       await reconcile()

@@ -464,8 +464,10 @@ Why: accepted the recommendation.
 - **Telemetry log.** The hard-coded telemetry log for `test_sensors/ultrasonic_sensor` is
   removed ([c12]).
 - **Env.** `ENV_AMQP_URL` goes in `.env.shared.example`, because both services read it ([c13]).
-  `services/devices/.env.example` gets the `POSTGRES_*` variables with `POSTGRES_DB` set to the
-  D-9 database.
+  `services/devices/.env.example` gets the `POSTGRES_*` connection variables. The D-9 database
+  name is fixed in the service's code, as it was in device-ingest, so the example has no
+  `POSTGRES_DB` (review round 3). Only the Postgres container in `compose.system.yml` sets it, to
+  create the database.
 - **RabbitMQ in the system stack.** It uses a named volume, a fixed `hostname`, a
   `rabbitmq-diagnostics -q ping` healthcheck and no published AMQP port. The bridge and `devices`
   start after it is healthy. The fixed hostname matters because RabbitMQ "stores data based on
@@ -483,7 +485,8 @@ Why: accepted the recommendation.
     `device-ingest`.
 - **Docs.** These are updated: `docs/architecture.md`, `docs/conventions/backend.md`,
   `testing.md`, `tooling.md` (local RabbitMQ), `contracts.md` (the DTO path) and `repository.md`
-  (the example service name), the service commands line in `CLAUDE.md`, and the DTO import in
+  (the example service name), the status rows in `docs/goals.md` that this feature changes, the
+  service commands line in `CLAUDE.md`, and the DTO import in
   `tests/system/stack.system.test.ts`. A new `docs/conventions/amqp.md` holds the D-2 contract and
   the delivery rules, as `mqtt.md` does for MQTT.
 

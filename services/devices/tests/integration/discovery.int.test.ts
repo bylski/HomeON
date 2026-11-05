@@ -179,6 +179,7 @@ describe('devices discovery consumer', () => {
         }
       }
       expect(await readyCount(amqp, DISCOVERY_QUEUE)).toBe(0)
+      expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
     })
   })
 

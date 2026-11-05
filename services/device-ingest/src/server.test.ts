@@ -41,6 +41,10 @@ type AmqpCalls = {
     channel: number
   }[]
   prefetches: number[]
+  // what the last `prefetch` call set on each raw channel, by channel number
+  channelPrefetch: Record<number, { count: number; global: boolean }>
+  // messages handed to a consumer and not settled yet, like the broker's unacked messages
+  inFlight: Map<FakeDelivery, { channel: number; consumer: number }>
   // `channel` numbers the raw channels in creation order, a reconnect creates a fresh one
   queues: { name: string; options: Record<string, unknown>; channel: number }[]
   bindings: { queue: string; exchange: string; pattern: string; channel: number }[]
@@ -144,12 +148,14 @@ vi.mock('@home-on/amqp', async () => {
     const calls = h.amqpCalls
     const id = h.rawChannels.length
     const reject = (message: FakeDelivery, requeue = true) => {
+      calls.inFlight.delete(message)
       calls.rejected.push({ message, requeue })
     }
     const channel = lenient(
       Object.assign(new EventEmitter(), {
-        prefetch: vi.fn(async (count: number) => {
+        prefetch: vi.fn(async (count: number, global = false) => {
           calls.prefetches.push(count)
+          calls.channelPrefetch[id] = { count, global }
         }),
         assertQueue: vi.fn(async (name: string, options: Record<string, unknown> = {}) => {
           calls.queues.push({ name, options, channel: id })
@@ -171,6 +177,7 @@ vi.mock('@home-on/amqp', async () => {
           if (consumer) consumer.cancelled = true
         }),
         ack: vi.fn((message: FakeDelivery) => {
+          calls.inFlight.delete(message)
           calls.acked.push(message)
         }),
         nack: vi.fn((message: FakeDelivery, _allUpTo?: boolean, requeue = true) =>
@@ -195,9 +202,11 @@ vi.mock('@home-on/amqp', async () => {
         close: vi.fn(async () => undefined),
         // the library's channel wrapper can ack and cancel too
         ack: vi.fn((message: FakeDelivery) => {
+          h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.acked.push(message)
         }),
         nack: vi.fn((message: FakeDelivery, _allUpTo?: boolean, requeue = true) => {
+          h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.rejected.push({ message, requeue })
         }),
         cancelAll: vi.fn(async () => {
@@ -234,6 +243,8 @@ vi.mock('@home-on/amqp', async () => {
         } else {
           // the channels die with the connection, and so do their consumers
           h.amqpCalls.consumers.forEach((consumer) => (consumer.cancelled = true))
+          // the broker requeues what the dead channels still held
+          h.amqpCalls.inFlight.clear()
           emitter.emit('disconnect', { err: new Error('connection lost') })
         }
       },
@@ -312,6 +323,8 @@ describe('the bridge', () => {
     h.amqpCalls = {
       consumers: [],
       prefetches: [],
+      channelPrefetch: {},
+      inFlight: new Map(),
       queues: [],
       bindings: [],
       acked: [],
@@ -652,6 +665,20 @@ describe('the bridge', () => {
     })
   })
 
+  describe('unconfirmed telemetry publishes', () => {
+    it('drops the 101st telemetry reading while 100 are waiting', async () => {
+      h.publish.mockImplementation(() => new Promise(() => {}))
+      for (let i = 0; i < 100; i++) {
+        await receive(`home-on/v1/telemetry/esp1/c${i}`, TELEMETRY)
+      }
+      expect(h.publish).toHaveBeenCalledTimes(100)
+
+      await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+
+      expect(h.publish).toHaveBeenCalledTimes(100)
+    })
+  })
+
   describe('commands from RabbitMQ', () => {
     const COMMAND_QUEUE = 'device-ingest.commands'
     const KEY = 'v1.commands.esp1.led.switch'
@@ -682,12 +709,35 @@ describe('the bridge', () => {
       properties: { headers },
     })
 
-    /** hands a message to the bridge's command consumer, as RabbitMQ would */
+    /**
+     * RabbitMQ's prefetch rule: a consumer gets a message only while the unacked ones are below
+     * the limit, counted per consumer, or per channel when the prefetch was set as global
+     */
+    const brokerAllows = (consumer: AmqpCalls['consumers'][number]) => {
+      const limit = h.amqpCalls.channelPrefetch[consumer.channel]
+      if (!limit || limit.count === 0) return true
+      const index = h.amqpCalls.consumers.indexOf(consumer)
+      const unacked = [...h.amqpCalls.inFlight.values()].filter((entry) =>
+        limit.global ? entry.channel === consumer.channel : entry.consumer === index,
+      )
+      return unacked.length < limit.count
+    }
+
+    /**
+     * hands a message to the bridge's command consumer, as RabbitMQ would; a message the prefetch
+     * does not allow stays in the queue, and false is returned
+     */
     const deliver = async (message: FakeDelivery) => {
       const consumer = activeConsumers().at(-1)
       expect(consumer, 'the bridge has no active command consumer').toBeDefined()
+      if (!brokerAllows(consumer!)) return false
+      h.amqpCalls.inFlight.set(message, {
+        channel: consumer!.channel,
+        consumer: h.amqpCalls.consumers.indexOf(consumer!),
+      })
       void consumer!.callback(message)
       await flush()
+      return true
     }
 
     const isAcked = (message: FakeDelivery) => h.amqpCalls.acked.includes(message)
@@ -810,7 +860,7 @@ describe('the bridge', () => {
     })
 
     it('forwards a command that carries no value', async () => {
-      await deliver(delivery(KEY, { timestamp: 5, command: 'toggle' }))
+      await deliver(delivery(KEY, { timestamp: 5, command: 'switch' }))
       expect(mqttPublishes).toHaveLength(1)
     })
 
@@ -895,10 +945,32 @@ describe('the bridge', () => {
         h.mqtt.setConnected(false)
         await flush()
 
-        void consumer.callback(delivery(KEY, COMMAND))
+        const message = delivery(KEY, COMMAND)
+        void consumer.callback(message)
         await flush()
 
         expect(mqttPublishes).toHaveLength(0)
+        // it waits in RabbitMQ, where the TTL still applies
+        expect(h.amqpCalls.rejected).toContainEqual({ message, requeue: true })
+        expect(isAcked(message)).toBe(false)
+      })
+
+      it('lets no second command in flight after MQTT dropped and came back', async () => {
+        // the first command waits for its MQTT confirmation while the connection drops
+        await deliver(delivery(KEY, COMMAND))
+        expect(mqttPublishes).toHaveLength(1)
+        h.mqtt.setConnected(false)
+        await flush()
+        h.mqtt.setConnected(true)
+        await flush()
+
+        await deliver(delivery(KEY, COMMAND))
+        expect(h.amqpCalls.inFlight.size).toBeLessThanOrEqual(1)
+
+        await finishAll()
+        await deliver(delivery(KEY, COMMAND))
+        await finishAll()
+        expect(h.amqpCalls.inFlight.size).toBeLessThanOrEqual(1)
       })
 
       it('ends up consuming after a failed attempt to start the consumer', async () => {

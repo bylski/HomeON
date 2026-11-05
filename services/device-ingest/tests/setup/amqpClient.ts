@@ -17,7 +17,10 @@ export const connectTestAmqp = (): Promise<ChannelModel> => connect(inject('test
 export const declareQueue = async (connection: ChannelModel, queue: string, binding: string) => {
   const channel = await connection.createChannel()
   await channel.assertExchange(EXCHANGE, 'topic', { durable: true })
-  await channel.assertQueue(queue, { durable: true })
+  await channel.assertQueue(queue, {
+    durable: true,
+    arguments: { 'x-dead-letter-exchange': DEAD_LETTER_EXCHANGE },
+  })
   await channel.bindQueue(queue, EXCHANGE, binding)
   await channel.close()
 }
