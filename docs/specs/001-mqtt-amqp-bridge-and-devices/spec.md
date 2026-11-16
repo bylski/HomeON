@@ -411,6 +411,31 @@ every body anyway.
 
 Why: accepted the recommendation.
 
+### D-12 · A channel that dies while the connection stays up — **Reconnect after 5 s only when our own setup fails** · decided by Patryk Przybylski
+
+Found after review. When RabbitMQ closes only a channel, amqp-connection-manager 5.0.1 does not open
+a new channel by itself ("Wait for another reconnect to create a new channel.", [34]). In practice
+the reconnect comes anyway: amqplib emits `'error'` on the raw channel when the server closes it
+([36]), nothing listens for it, so the error is rethrown ([37]) and the connection drops; the
+manager then reconnects. A real-broker run confirmed it: after a forced channel error both
+services recovered by themselves in about 5 s. What is not covered is a setup that throws in our
+own code while the channel stays open, which leaves the consumer running on a half-set-up
+channel.
+
+| Option                                                                                                                                                          | For                                                                                                            | Against                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| A. Only when our own setup throws, call `connection.reconnect()` after 5 s, and pin the library's recovery from server-closed channels with an integration test | A few lines per service; the test fails if a future `'error'` listener on the raw channel stops the escalation | Recovery from server-closed channels still rests on amqplib's behaviour, guarded only by that test |
+| B. Watch channel closes ourselves too and reconnect after 5 s                                                                                                   | Recovery no longer depends on the unhandled-error escalation                                                   | More code that mostly duplicates what already happens                                              |
+| C. Rely on the library alone                                                                                                                                    | No new code                                                                                                    | A setup failing in our own code leaves the service half set up until restarted                     |
+
+The first version of this decision (full close-watching, decided before the library's escalation
+was known) was revised with the user once the real-broker run showed it.
+
+Recommendation: A, because it covers the one gap without re-implementing what the library chain
+already does.
+
+Why: accepted the recommendation after the revised evidence.
+
 ## Provided by dependencies
 
 Added in the design round after the spec was locked: the dependency inventory step did not exist
@@ -631,3 +656,7 @@ when this spec was written. Versions are the ones the lockfile pins.
 [31]: https://github.com/mqttjs/MQTT.js/blob/1019eff7bffbef34b30d6260d46a6c2b1bb23f0a/src/lib/client.ts#L1494-L1497 'MQTT.js client.ts: “this._resubscribeTopics[topic].qos < subOptions.qos ||”'
 [32]: https://github.com/mqttjs/MQTT.js/blob/1019eff7bffbef34b30d6260d46a6c2b1bb23f0a/src/lib/client.ts#L1779-L1782 'MQTT.js client.ts: “delete this._resubscribeTopics[topic2]”'
 [33]: https://github.com/mqttjs/MQTT.js/blob/1019eff7bffbef34b30d6260d46a6c2b1bb23f0a/src/lib/client.ts#L2419-L2422 'MQTT.js client.ts: “client not connected. Storing packet offline.”'
+[34]: https://github.com/jwalton/node-amqp-connection-manager/blob/8ee602835c4ef457a510ac5ff3476c102f0d7556/src/ChannelWrapper.ts 'amqp-connection-manager ChannelWrapper.ts: “Wait for another reconnect to create a new channel.”'
+[35]: https://github.com/jwalton/node-amqp-connection-manager/blob/8ee602835c4ef457a510ac5ff3476c102f0d7556/src/AmqpConnectionManager.ts 'amqp-connection-manager AmqpConnectionManager.ts: “If we have a connection, close it and immediately connect again.”'
+[36]: https://github.com/amqp-node/amqplib/blob/0bf17a010d2ecd4ef79d01998cd83224e68312c7/lib/channel.js 'amqplib channel.js: “Any remote closure is an error to us.”'
+[37]: https://github.com/amqp-node/amqplib/blob/0bf17a010d2ecd4ef79d01998cd83224e68312c7/lib/safe_emit.js 'amqplib safe_emit.js: “throw e;”'

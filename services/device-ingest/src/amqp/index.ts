@@ -17,6 +17,7 @@ const COMMAND_BINDING = 'v1.commands.#'
 // a command that waited longer is stale, and a late "switch on" is worse than a lost one (D-6)
 const COMMAND_TTL_MS = 30_000
 const CONSUMER_TAG = 'device-ingest.commands'
+const SETUP_RETRY_MS = 5000
 
 /** A command message with the ways to settle it. Each settles on the channel it came from. */
 export type CommandDelivery = {
@@ -60,7 +61,6 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     listeners.onConnect()
   })
   connection.on('disconnect', () => {
-    blocked = false
     listeners.onDisconnect()
   })
   connection.on('blocked', () => {
@@ -73,8 +73,8 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
 
   // set once the setup is done and cleared when the channel closes, so a failed setup stays visible
   let commandChannel: ConfirmChannel | undefined
-  // recorded before the setup runs, so a delivery on a channel whose setup failed can be settled
-  let latestChannel: ConfirmChannel | undefined
+  let reconnectTimer: NodeJS.Timeout | undefined
+  let stopped = false
   let registered = false
   let changing: Promise<void> = Promise.resolve()
 
@@ -97,32 +97,53 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     requeue: () => settle(() => channel.nack(message, false, true), 'requeue', message),
   })
 
+  // the manager opens no new channel while the connection stays up, so a failed setup of ours
+  // would leave the consumer on a half-set-up channel. The delay keeps a persistent failure from spinning
+  const reconnectLater = () => {
+    if (stopped || reconnectTimer) {
+      return
+    }
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined
+      connection.reconnect()
+    }, SETUP_RETRY_MS)
+  }
+
+  const setupChannel = async (rawChannel: ConfirmChannel) => {
+    commandChannel = undefined
+    await declareDeadLetterTopology(rawChannel)
+    rawChannel.on('return', listeners.onReturn)
+    await rawChannel.assertQueue(COMMAND_QUEUE, {
+      durable: true,
+      arguments: {
+        'x-message-ttl': COMMAND_TTL_MS,
+        'x-dead-letter-exchange': DEAD_LETTER_EXCHANGE_NAME,
+      },
+    })
+    await rawChannel.bindQueue(COMMAND_QUEUE, EXCHANGE_NAME, COMMAND_BINDING)
+    // one command at a time reaches MQTT. The limit covers the whole channel (global), because a
+    // command still waiting for its MQTT ack stays unacked when the consumer is cancelled, and a
+    // per-consumer limit would let the next consumer take a second one
+    await rawChannel.prefetch(1, true)
+    rawChannel.once('close', () => {
+      if (commandChannel === rawChannel) {
+        commandChannel = undefined
+      }
+    })
+    commandChannel = rawChannel
+  }
+
   const channel = connection.createChannel({
     json: false,
     // runs on every reconnect, on the new channel
     setup: async (rawChannel: ConfirmChannel) => {
-      latestChannel = rawChannel
-      commandChannel = undefined
-      await declareDeadLetterTopology(rawChannel)
-      rawChannel.on('return', listeners.onReturn)
-      await rawChannel.assertQueue(COMMAND_QUEUE, {
-        durable: true,
-        arguments: {
-          'x-message-ttl': COMMAND_TTL_MS,
-          'x-dead-letter-exchange': DEAD_LETTER_EXCHANGE_NAME,
-        },
-      })
-      await rawChannel.bindQueue(COMMAND_QUEUE, EXCHANGE_NAME, COMMAND_BINDING)
-      // one command at a time reaches MQTT. The limit covers the whole channel (global), because a
-      // command still waiting for its MQTT ack stays unacked when the consumer is cancelled, and a
-      // per-consumer limit would let the next consumer take a second one
-      await rawChannel.prefetch(1, true)
-      rawChannel.once('close', () => {
-        if (commandChannel === rawChannel) {
-          commandChannel = undefined
-        }
-      })
-      commandChannel = rawChannel
+      try {
+        await setupChannel(rawChannel)
+      } catch (e) {
+        logger.error(`Setting up the command channel failed, reconnecting: ${e}`)
+        reconnectLater()
+        throw e
+      }
     },
   })
   // a failed setup is emitted here, and without a listener it would crash the process
@@ -137,9 +158,8 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     }
     // the library starts the consumer even after a failed setup, and a command must not vanish
     logger.warn(`Command ${message.fields.routingKey} arrived on a channel that is not set up`)
-    if (latestChannel) {
-      toDelivery(latestChannel, message).requeue()
-    }
+    // synchronous, so the wrapper's current channel is the one that delivered the message
+    channel.nack(message, false, true)
   }
 
   const applyConsuming = async (wanted: boolean) => {
@@ -172,6 +192,9 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
       return changing
     },
     close: async () => {
+      stopped = true
+      clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
       await channel.close()
       await connection.close()
     },

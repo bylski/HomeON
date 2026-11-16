@@ -4,7 +4,7 @@ import {
   declareDeadLetterTopology,
   EXCHANGE_NAME,
 } from '@home-on/amqp'
-import { drainQueue } from '@home-on/test-helpers'
+import { drainBodies, drainQueue } from '@home-on/test-helpers'
 import type { ChannelModel } from 'amqplib'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { connectTestAmqp } from '../setup/amqpClient.js'
@@ -76,7 +76,6 @@ describe('the shared dead-letter topology on RabbitMQ', () => {
       await channel.close().catch(() => {})
     }
 
-    const messages = await drainQueue(amqp, DEAD_LETTER_QUEUE_NAME)
-    expect(messages.map((message) => message.content.toString())).toEqual(['dead body'])
+    expect(await drainBodies(amqp, DEAD_LETTER_QUEUE_NAME)).toEqual(['dead body'])
   })
 })

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import type { DeviceDiscoveryEvent } from '@home-on/generated/events'
 import type { ConsumeMessage } from 'amqplib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { processMessage, startDiscoveryConsumer } from './consumer.js'
@@ -15,18 +16,37 @@ type RawConsumer = {
   cancelled: boolean
   tag: string
 }
+type FakeConnection = EventEmitter & {
+  isConnected: () => boolean
+  setConnected: (connected: boolean) => void
+  reconnect: ReturnType<typeof vi.fn<() => Promise<void>>>
+}
 const amqp = vi.hoisted(() => ({
   wrappers: [] as EventEmitter[],
   // every consumer started on a raw channel, in order
   consumers: [] as RawConsumer[],
+  // the connection manager of the latest connectAmqp call
+  connection: undefined as unknown as FakeConnection,
+  // how many of the next runs of the setups fail, like a broker refusing a declaration
+  failSetups: 0,
+  // like failSetups, but the raw channel stays open, as the library leaves it: the failed setup is
+  // only reported as an 'error' on the wrapper
+  failSetupsKeepOpen: 0,
+  // every wrapper's way to lose its raw channel while the connection stays up
+  closeChannels: [] as (() => void)[],
+  // every wrapper's way to run its setups on a fresh raw channel, like a new connection does
+  runSetups: [] as (() => Promise<void>)[],
 }))
 vi.mock('@home-on/amqp', async () => {
   const { EventEmitter } = await import('node:events')
   type Fn = (...args: never[]) => unknown
 
-  const createRawChannel = () =>
+  const createRawChannel = (failing = false) =>
     Object.assign(new EventEmitter(), {
-      assertQueue: vi.fn(async (queue: string) => ({ queue })),
+      assertQueue: vi.fn(async (queue: string) => {
+        if (failing) throw new Error('setup failed')
+        return { queue }
+      }),
       bindQueue: vi.fn(async () => undefined),
       prefetch: vi.fn(async () => undefined),
       consume: vi.fn(
@@ -104,17 +124,45 @@ vi.mock('@home-on/amqp', async () => {
 
     // the library sets the channel up once the connection is there, and a failed setup is only
     // reported as an 'error' event
-    const ready: Promise<void> = Promise.resolve().then(async () => {
-      channel = createRawChannel()
+    const runSetups = async () => {
+      let failing = false
+      let keepOpen = false
+      if (amqp.failSetups > 0) {
+        amqp.failSetups -= 1
+        failing = true
+      } else if (amqp.failSetupsKeepOpen > 0) {
+        amqp.failSetupsKeepOpen -= 1
+        failing = true
+        keepOpen = true
+      }
+      const raw = createRawChannel(failing)
+      channel = raw
+      let failed = false
       for (const setup of [...setups]) {
         try {
-          await (setup as (c: unknown) => unknown)(channel)
+          await (setup as (c: unknown) => unknown)(raw)
         } catch (error) {
+          failed = true
           wrapper.emit('error', error)
         }
       }
+      if (failed && !keepOpen) {
+        // the library opens no new channel until the connection drops
+        closeChannel()
+        return
+      }
       for (const consumer of [...consumers]) await startConsumer(consumer)
-    })
+    }
+    // the channel dies and its consumers with it; the wrapper only forgets the channel and says nothing
+    const closeChannel = () => {
+      const closed = channel
+      channel = undefined
+      amqp.consumers.forEach((consumer) => (consumer.cancelled = true))
+      closed?.emit('close')
+    }
+    const ready: Promise<void> = Promise.resolve().then(runSetups)
+    amqp.closeChannels.push(closeChannel)
+    amqp.runSetups.push(runSetups)
     amqp.wrappers.push(wrapper)
     return wrapper
   }
@@ -122,12 +170,34 @@ vi.mock('@home-on/amqp', async () => {
     EXCHANGE_NAME: 'home-on',
     DEAD_LETTER_EXCHANGE_NAME: 'home-on.dead-letter',
     declareDeadLetterTopology: vi.fn(async () => undefined),
-    connectAmqp: vi.fn(() =>
-      Object.assign(new EventEmitter(), {
+    connectAmqp: vi.fn(() => {
+      let connected = true
+      const connection: FakeConnection = Object.assign(new EventEmitter(), {
         createChannel: vi.fn(createWrapper),
         close: vi.fn(async () => undefined),
-      }),
-    ),
+        isConnected: () => connected,
+        // like amqp-connection-manager: the channels die with a dropped connection, and every
+        // wrapper runs its setups again on a fresh channel once the connection is back
+        setConnected(next: boolean) {
+          if (next === connected) return
+          connected = next
+          if (next) {
+            connection.emit('connect', { connection: {}, url: 'amqp://fake' })
+            for (const run of amqp.runSetups) void run()
+          } else {
+            amqp.closeChannels.forEach((close) => close())
+            connection.emit('disconnect', { err: new Error('connection lost') })
+          }
+        },
+        // drops the current connection and connects again
+        reconnect: vi.fn(async () => {
+          connection.setConnected(false)
+          connection.setConnected(true)
+        }),
+      })
+      amqp.connection = connection
+      return connection
+    }),
   }
 })
 
@@ -450,5 +520,100 @@ describe('startDiscoveryConsumer when RabbitMQ cancels the consumer', () => {
     } finally {
       await consumer.stop()
     }
+  })
+})
+
+describe('startDiscoveryConsumer when a setup of its channel fails', () => {
+  // amqp-connection-manager opens no new channel until the whole connection drops, so the service
+  // has to ask for a reconnect itself, after a delay that keeps a persistent failure from spinning
+  const RETRY_MS = 5000
+
+  const active = () => amqp.consumers.filter((c) => c.queue === 'devices.discovery' && !c.cancelled)
+  const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+  let handle: ReturnType<
+    typeof vi.fn<(routingKey: string, payload: DeviceDiscoveryEvent) => Promise<void>>
+  >
+  let consumer: Awaited<ReturnType<typeof startDiscoveryConsumer>> | undefined
+
+  /** hands a discovery to the consumer the way the broker would and waits for the handler */
+  const deliverDiscovery = async () => {
+    expect(active()).toHaveLength(1)
+    handle.mockClear()
+    void active()[0].callback(buildMessage(JSON.stringify(event)))
+    await advance(0)
+    expect(handle).toHaveBeenCalledWith('v1.discovery.kitchen', event)
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    amqp.consumers.length = 0
+    amqp.closeChannels.length = 0
+    amqp.runSetups.length = 0
+    amqp.failSetups = 0
+    amqp.failSetupsKeepOpen = 0
+    handle = vi.fn().mockResolvedValue(undefined)
+    consumer = await startDiscoveryConsumer('amqp://fake', handle)
+    await advance(0)
+    expect(active()).toHaveLength(1)
+  })
+
+  afterEach(async () => {
+    await consumer?.stop()
+    vi.useRealTimers()
+  })
+
+  // a setup that throws in our own code leaves the channel open, so nothing else notices
+  const failNextSetup = async (times = 1) => {
+    amqp.failSetupsKeepOpen = times
+    amqp.connection.setConnected(false)
+    amqp.connection.setConnected(true)
+    await advance(0)
+    expect(amqp.connection.isConnected()).toBe(true)
+  }
+
+  it('reconnects after the delay once a setup failed, and not before', async () => {
+    await failNextSetup()
+    expect(amqp.connection.reconnect).not.toHaveBeenCalled()
+
+    await advance(RETRY_MS - 1)
+    expect(amqp.connection.reconnect).not.toHaveBeenCalled()
+    await advance(1)
+
+    expect(amqp.connection.reconnect).toHaveBeenCalledTimes(1)
+    await deliverDiscovery()
+  })
+
+  it('retries a setup that keeps failing every 5 s and stops once it works', async () => {
+    await failNextSetup(3)
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await advance(RETRY_MS - 1)
+      expect(amqp.connection.reconnect).toHaveBeenCalledTimes(attempt - 1)
+      await advance(1)
+      expect(amqp.connection.reconnect).toHaveBeenCalledTimes(attempt)
+    }
+    // the setup run by the third reconnect is the fourth one, and it works
+    await advance(10 * RETRY_MS)
+    expect(amqp.connection.reconnect).toHaveBeenCalledTimes(3)
+    await deliverDiscovery()
+  })
+
+  it('does not ask for a reconnect when the whole connection dropped and came back', async () => {
+    amqp.connection.setConnected(false)
+    amqp.connection.setConnected(true)
+    await advance(0)
+
+    await advance(10 * RETRY_MS)
+
+    expect(amqp.connection.reconnect).not.toHaveBeenCalled()
+  })
+
+  it('does not reconnect when the service is stopped while the delay runs', async () => {
+    await failNextSetup()
+    await consumer!.stop()
+
+    await advance(10 * RETRY_MS)
+
+    expect(amqp.connection.reconnect).not.toHaveBeenCalled()
   })
 })

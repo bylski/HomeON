@@ -33,6 +33,8 @@ const sendCommand = async (command: ComponentCommandEvent) => {
       const connection: ChannelModel = await connectTestAmqp()
       try {
         const channel = await connection.createConfirmChannel()
+        // a missing exchange closes the channel, and waitForConfirms reports it for the retry
+        channel.on('error', () => {})
         channel.publish(EXCHANGE, KEY, Buffer.from(JSON.stringify(command)), {
           persistent: true,
           contentType: 'application/json',
@@ -94,6 +96,55 @@ describe('the bridge when RabbitMQ restarts', () => {
     await vi.waitFor(async () => expect(await health()).toBe(200), {
       timeout: 30_000,
       interval: 500,
+    })
+  }, 90_000)
+})
+
+// Pins the recovery the bridge gets from its libraries: a channel that RabbitMQ closes while the
+// connection stays up is not replaced by the connection manager itself. It recovers because
+// amqplib rethrows the unhandled error of the raw channel, which drops the connection, and the
+// manager then reconnects. A listener for that error on the raw channel would break the recovery.
+describe('the bridge when RabbitMQ closes only its channel', () => {
+  beforeAll(async () => {
+    app = await start(0)
+  })
+
+  beforeEach(async () => {
+    received = []
+    device = await createVirtualDevice({ brokerUrl, discovery: firmwareDiscovery('lamp') })
+    await device.onCommand('led', 'switch', (event) => received.push(event))
+  })
+
+  afterEach(async () => {
+    await device.disconnect()
+  })
+
+  afterAll(async () => {
+    await app?.stop()
+  })
+
+  it('delivers commands again after RabbitMQ closed its publishing channel', async () => {
+    await sendCommand({ timestamp: 1, command: 'switch', value: 'ON' })
+    await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 10_000, interval: 100 })
+
+    // publishing to a missing exchange makes RabbitMQ close the publishing channel, which is also
+    // the command channel, while the connection stays up
+    const connection = await connectTestAmqp()
+    try {
+      const channel = await connection.createChannel()
+      await channel.deleteExchange(EXCHANGE)
+      await channel.close()
+    } finally {
+      await connection.close().catch(() => {})
+    }
+    await device.sendTelemetry({ id: 'dist', metric: 'distance', value: 12, unit: 'cm' })
+
+    // the bridge declares the exchange and the binding again once it is back
+    const after: ComponentCommandEvent = { timestamp: 2, command: 'switch', value: 'OFF' }
+    await sendCommand(after)
+    await vi.waitFor(() => expect(received).toContainEqual(after), {
+      timeout: 30_000,
+      interval: 200,
     })
   }, 90_000)
 })

@@ -25,6 +25,7 @@ type FakeMqttClient = FakeEmitter & {
 type FakeAmqpConnection = FakeEmitter & {
   setConnected: (connected: boolean) => void
   isConnected: () => boolean
+  reconnect: ReturnType<typeof vi.fn<() => Promise<void>>>
 }
 
 type FakeDelivery = {
@@ -68,8 +69,6 @@ type AmqpCalls = {
   queues: { name: string; options: Record<string, unknown>; channel: number }[]
   bindings: { queue: string; exchange: string; pattern: string; channel: number }[]
   acked: FakeDelivery[]
-  // settled through the channel wrapper, which acts on whatever raw channel is current
-  wrapperSettled: FakeDelivery[]
   // a rejection with requeue turned off is how a message reaches the queue's dead-letter exchange
   rejected: { message: FakeDelivery; requeue: boolean }[]
 }
@@ -361,12 +360,10 @@ vi.mock('@home-on/amqp', async () => {
         ack: vi.fn((message: FakeDelivery) => {
           h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.acked.push(message)
-          h.amqpCalls.wrapperSettled.push(message)
         }),
         nack: vi.fn((message: FakeDelivery, _allUpTo?: boolean, requeue = true) => {
           h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.rejected.push({ message, requeue })
-          h.amqpCalls.wrapperSettled.push(message)
         }),
       }),
     )
@@ -384,6 +381,12 @@ vi.mock('@home-on/amqp', async () => {
       createChannel: vi.fn(createWrapper),
       close: vi.fn(async () => undefined),
       connect: vi.fn(async () => undefined),
+      // like amqp-connection-manager: drops the current connection, connects again and so runs
+      // every setup again on a fresh channel
+      reconnect: vi.fn(async () => {
+        connection.setConnected(false)
+        connection.setConnected(true)
+      }),
       setConnected(next: boolean) {
         connected = next
         if (next) {
@@ -484,7 +487,6 @@ describe('the bridge', () => {
       queues: [],
       bindings: [],
       acked: [],
-      wrapperSettled: [],
       rejected: [],
     }
     h.publish = vi.fn(async () => true)
@@ -1179,8 +1181,6 @@ describe('the bridge', () => {
       expect(mqttPublishes).toHaveLength(0)
       expect(isAcked(message)).toBe(false)
       expect(h.amqpCalls.rejected).toContainEqual({ message, requeue: true })
-      // the wrapper would settle it on whatever channel is current, which may be another one
-      expect(h.amqpCalls.wrapperSettled).not.toContain(message)
       expect(h.logger.error.mock.calls.length + h.logger.warn.mock.calls.length).toBeGreaterThan(0)
     })
 
@@ -1194,6 +1194,83 @@ describe('the bridge', () => {
       expect(activeConsumers()).toHaveLength(1)
       await deliver(delivery(KEY, COMMAND))
       expect(mqttPublishes).toHaveLength(1)
+    })
+
+    describe('when a setup of its channel fails', () => {
+      // amqp-connection-manager opens no new channel until the whole connection drops, so the
+      // bridge has to ask for a reconnect itself, after a delay that keeps a persistent failure
+      // from spinning
+      const RETRY_MS = 5000
+
+      const stopBridge = async () => {
+        const stopped = app
+        app = { ...app, stop: async () => {} }
+        await stopped.stop()
+      }
+
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+      })
+
+      // a setup that throws in our own code leaves the channel open, so nothing else notices
+      const failNextSetup = async (times = 1) => {
+        h.failSetupsKeepOpen = times
+        h.amqp.setConnected(false)
+        h.amqp.setConnected(true)
+        await flush()
+        expect(h.amqp.isConnected()).toBe(true)
+      }
+
+      it('reconnects after the delay once a setup failed, and not before', async () => {
+        await failNextSetup()
+        expect(h.amqp.reconnect).not.toHaveBeenCalled()
+
+        await vi.advanceTimersByTimeAsync(RETRY_MS - 1)
+        expect(h.amqp.reconnect).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        await flush()
+
+        expect(h.amqp.reconnect).toHaveBeenCalledTimes(1)
+        expect(activeConsumers()).toHaveLength(1)
+        await deliver(delivery(KEY, COMMAND))
+        expect(mqttPublishes).toHaveLength(1)
+      })
+
+      it('retries a setup that keeps failing every 5 s and stops once it works', async () => {
+        await failNextSetup(3)
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          await vi.advanceTimersByTimeAsync(RETRY_MS - 1)
+          expect(h.amqp.reconnect).toHaveBeenCalledTimes(attempt - 1)
+          await vi.advanceTimersByTimeAsync(1)
+          await flush()
+          expect(h.amqp.reconnect).toHaveBeenCalledTimes(attempt)
+        }
+        // the setup run by the third reconnect is the fourth one, and it works
+        await vi.advanceTimersByTimeAsync(10 * RETRY_MS)
+        expect(h.amqp.reconnect).toHaveBeenCalledTimes(3)
+        await deliver(delivery(KEY, COMMAND))
+        expect(mqttPublishes).toHaveLength(1)
+      })
+
+      it('does not ask for a reconnect when the whole connection dropped and came back', async () => {
+        h.amqp.setConnected(false)
+        h.amqp.setConnected(true)
+        await flush()
+
+        await vi.advanceTimersByTimeAsync(10 * RETRY_MS)
+
+        expect(h.amqp.reconnect).not.toHaveBeenCalled()
+      })
+
+      it('does not reconnect when the bridge is stopped while the delay runs', async () => {
+        await failNextSetup()
+        await stopBridge()
+
+        await vi.advanceTimersByTimeAsync(10 * RETRY_MS)
+
+        expect(h.amqp.reconnect).not.toHaveBeenCalled()
+      })
     })
 
     describe('while MQTT is disconnected', () => {

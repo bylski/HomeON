@@ -15,6 +15,7 @@ const DISCOVERY_BINDING_KEY = 'v1.discovery.#'
 
 const INITIAL_RETRY_DELAY_MS = 1000
 const MAX_RETRY_DELAY_MS = 30_000
+const SETUP_RETRY_MS = 5000
 
 const TEMPORARY_SOCKET_CODES = new Set([
   'ECONNREFUSED',
@@ -155,21 +156,40 @@ const retryUntilSettled = async (
  */
 export const startDiscoveryConsumer = async (url: string, handle: MessageHandler) => {
   const connection = connectAmqp(url)
+  let reconnectTimer: NodeJS.Timeout | undefined
+  let stopped = false
+  // the manager opens no new channel while the connection stays up, so a failed setup of ours
+  // would leave the consumer on a half-set-up channel. The delay keeps a persistent failure from spinning
+  const reconnectLater = () => {
+    if (stopped || reconnectTimer) {
+      return
+    }
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined
+      connection.reconnect()
+    }, SETUP_RETRY_MS)
+  }
   // the wrapper's consume callback does not hand over its channel, which settling needs
   let rawChannel: Channel | undefined
   const channelWrapper = connection.createChannel({
     // runs again on every reconnect
     setup: async (channel: Channel) => {
       rawChannel = channel
-      await declareDeadLetterTopology(channel)
-      // the arguments are fixed for the lifetime of the queue, see docs/conventions/amqp.md
-      await channel.assertQueue(DISCOVERY_QUEUE_NAME, {
-        durable: true,
-        arguments: { 'x-dead-letter-exchange': DEAD_LETTER_EXCHANGE_NAME },
-      })
-      await channel.bindQueue(DISCOVERY_QUEUE_NAME, EXCHANGE_NAME, DISCOVERY_BINDING_KEY)
-      // one at a time keeps the order and lets a retry hold the queue while Postgres is down
-      await channel.prefetch(1)
+      try {
+        await declareDeadLetterTopology(channel)
+        // the arguments are fixed for the lifetime of the queue, see docs/conventions/amqp.md
+        await channel.assertQueue(DISCOVERY_QUEUE_NAME, {
+          durable: true,
+          arguments: { 'x-dead-letter-exchange': DEAD_LETTER_EXCHANGE_NAME },
+        })
+        await channel.bindQueue(DISCOVERY_QUEUE_NAME, EXCHANGE_NAME, DISCOVERY_BINDING_KEY)
+        // one at a time keeps the order and lets a retry hold the queue while Postgres is down
+        await channel.prefetch(1)
+      } catch (error) {
+        logger.error(`Setting up the channel failed, reconnecting: ${error}`)
+        reconnectLater()
+        throw error
+      }
     },
   })
   // a failed setup is emitted here, and without a listener it would crash the process
@@ -190,6 +210,9 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
 
   return {
     stop: async () => {
+      stopped = true
+      clearTimeout(reconnectTimer)
+      reconnectTimer = undefined
       await channelWrapper.close()
       await connection.close()
     },
