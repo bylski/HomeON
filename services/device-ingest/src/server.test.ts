@@ -68,6 +68,8 @@ type AmqpCalls = {
   queues: { name: string; options: Record<string, unknown>; channel: number }[]
   bindings: { queue: string; exchange: string; pattern: string; channel: number }[]
   acked: FakeDelivery[]
+  // settled through the channel wrapper, which acts on whatever raw channel is current
+  wrapperSettled: FakeDelivery[]
   // a rejection with requeue turned off is how a message reaches the queue's dead-letter exchange
   rejected: { message: FakeDelivery; requeue: boolean }[]
 }
@@ -80,6 +82,9 @@ const h = vi.hoisted(() => ({
   wrappers: [] as FakeWrapperState[],
   // how many of the next runs of the setups fail, like a broker refusing a declaration
   failSetups: 0,
+  // like failSetups, but the raw channel stays open and keeps its consumers, as the library
+  // leaves it: it only reports the failed setup as an 'error' on the wrapper
+  failSetupsKeepOpen: 0,
   // how many of the next `consume` calls reject
   failConsumes: 0,
   // what the bridge does on its AMQP channels, recorded for the command tests
@@ -258,19 +263,27 @@ vi.mock('@home-on/amqp', async () => {
   // connect. A failing setup is only emitted as 'error' on the wrapper, and the channel is closed
   const runSetups = async (state: FakeWrapperState) => {
     let failing = false
+    let keepOpen = false
     if (h.failSetups > 0) {
       h.failSetups -= 1
       failing = true
+    } else if (h.failSetupsKeepOpen > 0) {
+      h.failSetupsKeepOpen -= 1
+      failing = true
+      keepOpen = true
     }
     const channel = createRawChannel(failing)
     state.channel = channel as unknown as FakeEmitter
     try {
       for (const setup of [...state.setups]) await setup(channel)
     } catch (error) {
-      state.channel = undefined
-      channel.emit('close')
+      if (!keepOpen) {
+        state.channel = undefined
+        channel.emit('close')
+        state.emitter.emit('error', error, { name: undefined })
+        return
+      }
       state.emitter.emit('error', error, { name: undefined })
-      return
     }
     for (const consumer of [...state.consumers]) {
       await startConsumer(state, consumer).catch((error) => state.emitter.emit('error', error))
@@ -348,10 +361,12 @@ vi.mock('@home-on/amqp', async () => {
         ack: vi.fn((message: FakeDelivery) => {
           h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.acked.push(message)
+          h.amqpCalls.wrapperSettled.push(message)
         }),
         nack: vi.fn((message: FakeDelivery, _allUpTo?: boolean, requeue = true) => {
           h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.rejected.push({ message, requeue })
+          h.amqpCalls.wrapperSettled.push(message)
         }),
       }),
     )
@@ -459,6 +474,7 @@ describe('the bridge', () => {
     h.rawChannels.length = 0
     h.wrappers.length = 0
     h.failSetups = 0
+    h.failSetupsKeepOpen = 0
     h.failConsumes = 0
     h.amqpCalls = {
       consumers: [],
@@ -468,6 +484,7 @@ describe('the bridge', () => {
       queues: [],
       bindings: [],
       acked: [],
+      wrapperSettled: [],
       rejected: [],
     }
     h.publish = vi.fn(async () => true)
@@ -632,7 +649,7 @@ describe('the bridge', () => {
 
     it('drops telemetry while RabbitMQ blocks publishers, and publishes it again after', async () => {
       // a blocked connection still counts as connected, but the library would buffer the reading
-      h.amqp.emit('blocked', 'low on memory')
+      h.amqp.emit('blocked', { reason: 'low on memory' })
       await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
       expect(h.publish).not.toHaveBeenCalled()
 
@@ -640,6 +657,54 @@ describe('the bridge', () => {
       await flush()
       await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
       expect(h.publish).toHaveBeenCalledTimes(1)
+    })
+
+    it('publishes telemetry again after a new connection, which is not blocked', async () => {
+      // the library emits 'unblocked' only when the broker lifts the block on the same connection
+      h.amqp.emit('blocked', { reason: 'low on memory' })
+      await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+      expect(h.publish).not.toHaveBeenCalled()
+
+      h.amqp.setConnected(false)
+      h.amqp.setConnected(true)
+      await flush()
+      await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+
+      expect(h.publish).toHaveBeenCalledTimes(1)
+    })
+
+    describe('while the connection is up but the command channel is not usable', () => {
+      const reconnect = async () => {
+        h.amqp.setConnected(false)
+        h.amqp.setConnected(true)
+        await flush()
+      }
+
+      it('drops telemetry while the command channel is not set up', async () => {
+        h.failSetups = 1
+        await reconnect()
+        expect(h.amqp.isConnected()).toBe(true)
+
+        await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+        expect(h.publish).not.toHaveBeenCalled()
+
+        await reconnect()
+        await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+        expect(h.publish).toHaveBeenCalledTimes(1)
+      })
+
+      it('drops telemetry after the command channel has closed', async () => {
+        for (const state of h.wrappers) state.closeChannel()
+        await flush()
+        expect(h.amqp.isConnected()).toBe(true)
+
+        await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+        expect(h.publish).not.toHaveBeenCalled()
+
+        await reconnect()
+        await receive('home-on/v1/telemetry/esp1/dist', TELEMETRY)
+        expect(h.publish).toHaveBeenCalledTimes(1)
+      })
     })
 
     it('does not replay discovery because a telemetry publish failed', async () => {
@@ -712,6 +777,47 @@ describe('the bridge', () => {
         })
       }
     }
+
+    describe('after the bridge was stopped', () => {
+      // the test stops the bridge itself, so the shared cleanup must not stop it a second time
+      const stopBridge = async () => {
+        const stopped = app
+        app = { ...app, stop: async () => {} }
+        await stopped.stop()
+      }
+
+      it('does not arm a retry timer for a discovery publish that fails after the stop', async () => {
+        let fail: (error: Error) => void = () => {}
+        h.publish.mockImplementationOnce(() => new Promise((_resolve, reject) => (fail = reject)))
+        await receive(...discovery('esp1'))
+        await stopBridge()
+        const before = discoverySubscriptions().length
+
+        fail(new Error('connection lost'))
+        await flush()
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+
+        expect(discoverySubscriptions()).toHaveLength(before)
+      })
+
+      it('does not arm a retry timer for a discovery that is returned after the stop', async () => {
+        await receive(...discovery('esp1'))
+        await stopBridge()
+        const before = discoverySubscriptions().length
+
+        for (const channel of h.rawChannels) {
+          channel.emit('return', {
+            fields: { exchange: 'home-on', routingKey: 'v1.discovery.esp1' },
+            properties: { messageId: 'x', headers: { device_id: 'esp1' } },
+            content: Buffer.from(JSON.stringify(DISCOVERY)),
+          })
+        }
+        await flush()
+        await vi.advanceTimersByTimeAsync(10 * 60_000)
+
+        expect(discoverySubscriptions()).toHaveLength(before)
+      })
+    })
 
     it('does not re-subscribe when every discovery was confirmed', async () => {
       await receive(...discovery('esp1'))
@@ -1056,6 +1162,26 @@ describe('the bridge', () => {
       await deliver(delivery(KEY, COMMAND))
 
       expect(mqttPublishes).toHaveLength(1)
+    })
+
+    it('logs and requeues, on the channel it came from, a command delivered while its channel setup failed', async () => {
+      // the library keeps the channel open and still starts the consumer after a failed setup
+      h.failSetupsKeepOpen = 1
+      h.amqp.setConnected(false)
+      h.amqp.setConnected(true)
+      await flush()
+      expect(activeConsumers()).toHaveLength(1)
+      Object.values(h.logger).forEach((log) => log.mockClear())
+
+      const message = delivery(KEY, COMMAND)
+      await deliver(message)
+
+      expect(mqttPublishes).toHaveLength(0)
+      expect(isAcked(message)).toBe(false)
+      expect(h.amqpCalls.rejected).toContainEqual({ message, requeue: true })
+      // the wrapper would settle it on whatever channel is current, which may be another one
+      expect(h.amqpCalls.wrapperSettled).not.toContain(message)
+      expect(h.logger.error.mock.calls.length + h.logger.warn.mock.calls.length).toBeGreaterThan(0)
     })
 
     it('consumes again when RabbitMQ cancels the consumer', async () => {

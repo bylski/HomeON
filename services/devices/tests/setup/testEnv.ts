@@ -1,5 +1,6 @@
+import { purgeQueue } from '@home-on/test-helpers'
 import { beforeEach, inject } from 'vitest'
-import { connectTestAmqp, DEAD_LETTER_QUEUE, DISCOVERY_QUEUE, purgeQueue } from './amqpClient.js'
+import { connectTestAmqp, DEAD_LETTER_QUEUE, DISCOVERY_QUEUE } from './amqpClient.js'
 
 // must run before any src module is imported: the db and AMQP connection read process.env on import
 Object.assign(process.env, inject('testEnv'))

@@ -54,8 +54,15 @@ export type AmqpConnection = {
 export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpConnection => {
   let blocked = false
   const connection = connectAmqp(url)
-  connection.on('connect', listeners.onConnect)
-  connection.on('disconnect', listeners.onDisconnect)
+  // a new connection starts unblocked and never sends 'unblocked' for the old one
+  connection.on('connect', () => {
+    blocked = false
+    listeners.onConnect()
+  })
+  connection.on('disconnect', () => {
+    blocked = false
+    listeners.onDisconnect()
+  })
   connection.on('blocked', () => {
     blocked = true
   })
@@ -66,6 +73,8 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
 
   // set once the setup is done and cleared when the channel closes, so a failed setup stays visible
   let commandChannel: ConfirmChannel | undefined
+  // recorded before the setup runs, so a delivery on a channel whose setup failed can be settled
+  let latestChannel: ConfirmChannel | undefined
   let registered = false
   let changing: Promise<void> = Promise.resolve()
 
@@ -92,6 +101,7 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     json: false,
     // runs on every reconnect, on the new channel
     setup: async (rawChannel: ConfirmChannel) => {
+      latestChannel = rawChannel
       commandChannel = undefined
       await declareDeadLetterTopology(rawChannel)
       rawChannel.on('return', listeners.onReturn)
@@ -121,9 +131,14 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
   })
 
   const onMessage = (message: ConsumeMessage) => {
-    const rawChannel = commandChannel
-    if (rawChannel) {
-      listeners.onCommand(toDelivery(rawChannel, message))
+    if (commandChannel) {
+      listeners.onCommand(toDelivery(commandChannel, message))
+      return
+    }
+    // the library starts the consumer even after a failed setup, and a command must not vanish
+    logger.warn(`Command ${message.fields.routingKey} arrived on a channel that is not set up`)
+    if (latestChannel) {
+      toDelivery(latestChannel, message).requeue()
     }
   }
 

@@ -6,18 +6,114 @@ import { processMessage, startDiscoveryConsumer } from './consumer.js'
 const logger = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
 vi.mock('@home-on/logger/index', () => ({ buildLogger: () => logger }))
 
-// only the channel wrappers matter here: the library API is replaced by what the service may use
-const amqp = vi.hoisted(() => ({ wrappers: [] as EventEmitter[] }))
+// the library API is replaced by what the service may use. A wrapper behaves like
+// amqp-connection-manager's: it runs its setups on a raw channel when it connects and keeps the
+// consumers added with `consume`, which it starts again after the server cancels one (a null message)
+type RawConsumer = {
+  queue: string
+  callback: (message: ConsumeMessage | null) => unknown
+  cancelled: boolean
+  tag: string
+}
+const amqp = vi.hoisted(() => ({
+  wrappers: [] as EventEmitter[],
+  // every consumer started on a raw channel, in order
+  consumers: [] as RawConsumer[],
+}))
 vi.mock('@home-on/amqp', async () => {
   const { EventEmitter } = await import('node:events')
-  const createWrapper = () => {
+  type Fn = (...args: never[]) => unknown
+
+  const createRawChannel = () =>
+    Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn(async (queue: string) => ({ queue })),
+      bindQueue: vi.fn(async () => undefined),
+      prefetch: vi.fn(async () => undefined),
+      consume: vi.fn(
+        async (
+          queue: string,
+          callback: RawConsumer['callback'],
+          options?: { consumerTag?: string },
+        ) => {
+          const tag = options?.consumerTag ?? `tag-${amqp.consumers.length + 1}`
+          amqp.consumers.push({ queue, callback, cancelled: false, tag })
+          return { consumerTag: tag }
+        },
+      ),
+      cancel: vi.fn(async (tag: string) => {
+        const consumer = amqp.consumers.find((c) => c.tag === tag && !c.cancelled)
+        if (consumer) consumer.cancelled = true
+      }),
+      ack: vi.fn(),
+      nack: vi.fn(),
+      reject: vi.fn(),
+    })
+  type RawChannel = ReturnType<typeof createRawChannel>
+
+  type WrapperConsumer = {
+    queue: string
+    onMessage: (message: ConsumeMessage) => unknown
+    options: Record<string, unknown>
+  }
+
+  const createWrapper = (options?: { setup?: Fn }) => {
+    const setups: Fn[] = options?.setup ? [options.setup] : []
+    const consumers: WrapperConsumer[] = []
+    let channel: RawChannel | undefined
+
+    const startConsumer = async (consumer: WrapperConsumer): Promise<void> => {
+      if (!channel) return
+      await channel.consume(
+        consumer.queue,
+        (message) => {
+          if (message) {
+            consumer.onMessage(message)
+            return
+          }
+          // the broker cancelled the consumer: the library starts it again
+          startConsumer(consumer).catch((error) => wrapper.emit('error', error))
+        },
+        consumer.options,
+      )
+    }
+
     const wrapper = Object.assign(new EventEmitter(), {
-      waitForConnect: vi.fn(async () => undefined),
-      addSetup: vi.fn(async () => undefined),
-      consume: vi.fn(async () => ({ consumerTag: 'tag' })),
+      addSetup: vi.fn(async (setup: Fn) => {
+        setups.push(setup)
+        await ready
+        if (channel) await (setup as (c: unknown) => unknown)(channel)
+      }),
+      waitForConnect: vi.fn(async () => ready),
+      consume: vi.fn(
+        async (
+          queue: string,
+          onMessage: WrapperConsumer['onMessage'],
+          consumeOptions: Record<string, unknown> = {},
+        ) => {
+          await ready
+          const consumer = { queue, onMessage, options: consumeOptions }
+          consumers.push(consumer)
+          await startConsumer(consumer)
+          return { consumerTag: String(consumeOptions.consumerTag ?? 'tag') }
+        },
+      ),
       cancel: vi.fn(async () => undefined),
       cancelAll: vi.fn(async () => undefined),
       close: vi.fn(async () => undefined),
+    })
+
+    // the library sets the channel up once the connection is there, and a failed setup is only
+    // reported as an 'error' event
+    const ready: Promise<void> = Promise.resolve().then(async () => {
+      channel = createRawChannel()
+      for (const setup of [...setups]) {
+        try {
+          await (setup as (c: unknown) => unknown)(channel)
+        } catch (error) {
+          wrapper.emit('error', error)
+        }
+      }
+      for (const consumer of [...consumers]) await startConsumer(consumer)
     })
     amqp.wrappers.push(wrapper)
     return wrapper
@@ -323,6 +419,34 @@ describe('startDiscoveryConsumer', () => {
         .map((arg) => (arg instanceof Error ? arg.message : String(arg)))
         .join('\n')
       expect(logged).toContain('UNIQUE_CHANNEL_FAILURE')
+    } finally {
+      await consumer.stop()
+    }
+  })
+})
+
+describe('startDiscoveryConsumer when RabbitMQ cancels the consumer', () => {
+  beforeEach(() => {
+    amqp.consumers.length = 0
+  })
+
+  const active = () => amqp.consumers.filter((c) => c.queue === 'devices.discovery' && !c.cancelled)
+
+  it('stores a discovery published after the server cancel', async () => {
+    const handle = vi.fn().mockResolvedValue(undefined)
+    const consumer = await startDiscoveryConsumer('amqp://fake', handle)
+    try {
+      await vi.waitFor(() => expect(active()).toHaveLength(1))
+      // a server cancel (for example the queue's node restarted): the broker drops the consumer
+      // and tells the channel with a null message
+      const [cancelled] = active()
+      cancelled.cancelled = true
+      void cancelled.callback(null)
+
+      await vi.waitFor(() => expect(active()).toHaveLength(1))
+      void active()[0].callback(buildMessage(JSON.stringify(event)))
+
+      await vi.waitFor(() => expect(handle).toHaveBeenCalledWith('v1.discovery.kitchen', event))
     } finally {
       await consumer.stop()
     }

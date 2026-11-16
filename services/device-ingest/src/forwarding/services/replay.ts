@@ -27,6 +27,7 @@ export const createReplay = (options: {
   resubscribe: () => void
 }): Replay => {
   let pending = false
+  let stopped = false
   let delay = INITIAL_RETRY_DELAY_MS
   let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -43,7 +44,7 @@ export const createReplay = (options: {
   }
 
   const scheduleTimer = () => {
-    if (timer || !options.isAmqpConnected()) {
+    if (stopped || timer || !options.isAmqpConnected()) {
       return
     }
     timer = setTimeout(() => {
@@ -64,11 +65,14 @@ export const createReplay = (options: {
       }
     },
     run: () => {
-      if (pending) {
+      if (pending && !stopped) {
         replay()
       }
     },
     suspend: clearTimer,
-    stop: clearTimer,
+    stop: () => {
+      stopped = true
+      clearTimer()
+    },
   }
 }

@@ -1,4 +1,5 @@
 import type { FullDeviceDTO } from '@home-on/devices-contract/devices'
+import { drainBodies, restartContainer, startContainer, stopContainer } from '@home-on/test-helpers'
 import type { ChannelModel } from 'amqplib'
 import {
   afterAll,
@@ -16,11 +17,9 @@ import {
   connectTestAmqp,
   DEAD_LETTER_QUEUE,
   DISCOVERY_QUEUE,
-  drainQueue,
   publishDiscovery,
   readyCount,
 } from '../setup/amqpClient.js'
-import { restartContainer, startContainer, stopContainer } from '../setup/containers.js'
 
 const testEnv = inject('testEnv')
 
@@ -81,7 +80,7 @@ describe('devices when Postgres restarts', () => {
     }
 
     await waitForDevice('kitchen')
-    expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
+    expect(await drainBodies(amqp, DEAD_LETTER_QUEUE)).toEqual([])
     const stored = (await getDevices()).filter(({ id }) => id === 'kitchen')
     expect(stored).toHaveLength(1)
   }, 90_000)
@@ -95,7 +94,7 @@ describe('devices when Postgres restarts', () => {
     }
 
     await waitForDevice('hallway')
-    expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
+    expect(await drainBodies(amqp, DEAD_LETTER_QUEUE)).toEqual([])
   }, 90_000)
 
   it('keeps handling discoveries after Postgres came back', async () => {

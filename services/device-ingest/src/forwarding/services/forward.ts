@@ -51,7 +51,7 @@ export const createForwarder = (amqp: AmqpConnection, replay: Replay) => {
 
   const publishTelemetry = async (routingKey: string, content: Buffer, options: PublishOptions) => {
     // the library would queue the reading in memory until the reconnect or the unblock
-    if (!amqp.isConnected() || amqp.isBlocked() || telemetryInFlight >= MAX_IN_FLIGHT_TELEMETRY) {
+    if (!amqp.isReady() || amqp.isBlocked() || telemetryInFlight >= MAX_IN_FLIGHT_TELEMETRY) {
       return
     }
     telemetryInFlight += 1

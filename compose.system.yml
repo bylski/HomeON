@@ -36,7 +36,6 @@ services:
       POSTGRES_PORT: 5432
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: devices
       ENV_AMQP_URL: amqp://test:test@rabbitmq:5672
     ports: !override
       - '3000'

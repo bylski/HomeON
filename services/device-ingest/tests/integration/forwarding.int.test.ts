@@ -2,13 +2,13 @@ import type { ComponentTelemetryEvent, DeviceDiscoveryEvent } from '@home-on/gen
 import type { ChannelModel, GetMessage } from 'amqplib'
 import * as mqttLib from 'mqtt'
 import { afterAll, afterEach, beforeAll, describe, expect, inject, it, vi } from 'vitest'
+import { drainQueue } from '@home-on/test-helpers'
 import { start } from '../../src/server.js'
 import {
   connectTestAmqp,
   declareQueue,
   DISCOVERY_BINDING,
   DISCOVERY_QUEUE,
-  drainQueue,
   EXCHANGE,
 } from '../setup/amqpClient.js'
 

@@ -155,9 +155,12 @@ const retryUntilSettled = async (
  */
 export const startDiscoveryConsumer = async (url: string, handle: MessageHandler) => {
   const connection = connectAmqp(url)
+  // the wrapper's consume callback does not hand over its channel, which settling needs
+  let rawChannel: Channel | undefined
   const channelWrapper = connection.createChannel({
     // runs again on every reconnect
     setup: async (channel: Channel) => {
+      rawChannel = channel
       await declareDeadLetterTopology(channel)
       // the arguments are fixed for the lifetime of the queue, see docs/conventions/amqp.md
       await channel.assertQueue(DISCOVERY_QUEUE_NAME, {
@@ -167,15 +170,6 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
       await channel.bindQueue(DISCOVERY_QUEUE_NAME, EXCHANGE_NAME, DISCOVERY_BINDING_KEY)
       // one at a time keeps the order and lets a retry hold the queue while Postgres is down
       await channel.prefetch(1)
-      await channel.consume(DISCOVERY_QUEUE_NAME, (message) => {
-        if (!message) {
-          return
-        }
-        processMessage(channel, message, handle).catch((error) => {
-          // the channel closed while the message was held; the broker redelivers it
-          logger.error(`Could not settle message ${message.fields.routingKey}: ${error}`)
-        })
-      })
     },
   })
   // a failed setup is emitted here, and without a listener it would crash the process
@@ -183,6 +177,16 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
     logger.error(`Channel error: ${error}`)
   })
   await channelWrapper.waitForConnect()
+  // the wrapper starts this consumer again after a server cancel and after every reconnect
+  await channelWrapper.consume(DISCOVERY_QUEUE_NAME, (message) => {
+    if (!rawChannel) {
+      return
+    }
+    processMessage(rawChannel, message, handle).catch((error) => {
+      // the channel closed while the message was held; the broker redelivers it
+      logger.error(`Could not settle message ${message.fields.routingKey}: ${error}`)
+    })
+  })
 
   return {
     stop: async () => {

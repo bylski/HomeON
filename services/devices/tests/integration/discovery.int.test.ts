@@ -1,5 +1,6 @@
 import type { FullDeviceDTO } from '@home-on/devices-contract/devices'
 import type { DeviceDiscoveryEvent } from '@home-on/generated/events'
+import { drainBodies } from '@home-on/test-helpers'
 import type { ChannelModel } from 'amqplib'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { start } from '../../src/server.js'
@@ -7,7 +8,6 @@ import {
   connectTestAmqp,
   DEAD_LETTER_QUEUE,
   DISCOVERY_QUEUE,
-  drainQueue,
   EXCHANGE,
   publishDiscovery,
   publishRawDiscovery,
@@ -38,7 +38,7 @@ const waitForDeadLetters = async (count: number) => {
   const received: string[] = []
   await vi.waitFor(
     async () => {
-      received.push(...(await drainQueue(amqp, DEAD_LETTER_QUEUE)))
+      received.push(...(await drainBodies(amqp, DEAD_LETTER_QUEUE)))
       expect(received).toHaveLength(count)
     },
     { timeout: 5000, interval: 100 },
@@ -139,7 +139,7 @@ describe('devices discovery consumer', () => {
 
     await waitForDevice('kitchen')
     expect(await getDevices()).toHaveLength(1)
-    expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
+    expect(await drainBodies(amqp, DEAD_LETTER_QUEUE)).toEqual([])
   })
 
   describe('replayed discovery', () => {
@@ -179,7 +179,7 @@ describe('devices discovery consumer', () => {
         }
       }
       expect(await readyCount(amqp, DISCOVERY_QUEUE)).toBe(0)
-      expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
+      expect(await drainBodies(amqp, DEAD_LETTER_QUEUE)).toEqual([])
     })
   })
 
@@ -222,7 +222,7 @@ describe('devices discovery consumer', () => {
       await publishDiscovery(amqp, sensorDevice('kitchen'))
       await waitForDevice('kitchen')
       await vi.waitFor(async () => expect(await readyCount(amqp, DISCOVERY_QUEUE)).toBe(0))
-      expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
+      expect(await drainBodies(amqp, DEAD_LETTER_QUEUE)).toEqual([])
     })
   })
 

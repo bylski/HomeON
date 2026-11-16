@@ -12,6 +12,7 @@ import {
   it,
   vi,
 } from 'vitest'
+import { drainQueue } from '@home-on/test-helpers'
 import { createVirtualDevice, firmwareDiscovery } from '@home-on/virtual-device'
 import { start } from '../../src/server.js'
 import {
@@ -19,7 +20,6 @@ import {
   connectTestAmqp,
   DEAD_LETTER_EXCHANGE,
   DEAD_LETTER_QUEUE,
-  drainQueue,
   EXCHANGE,
 } from '../setup/amqpClient.js'
 

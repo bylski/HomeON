@@ -1,6 +1,6 @@
+import { findFreePort } from '@home-on/test-helpers'
 import { GenericContainer, Wait } from 'testcontainers'
 import type { TestProject } from 'vitest/node'
-import { findFreePort } from './containers.js'
 
 const AMQP_USER = 'test'
 const AMQP_PASSWORD = 'test'

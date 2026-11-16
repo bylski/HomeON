@@ -11,10 +11,10 @@ import {
   it,
   vi,
 } from 'vitest'
+import { restartContainer } from '@home-on/test-helpers'
 import { createVirtualDevice, firmwareDiscovery } from '@home-on/virtual-device'
 import { start } from '../../src/server.js'
 import { connectTestAmqp, EXCHANGE } from '../setup/amqpClient.js'
-import { restartContainer } from '../setup/containers.js'
 
 const testEnv = inject('testEnv')
 const brokerUrl = `mqtt://${testEnv.ENV_MQTT_HOST}:${testEnv.ENV_MQTT_PORT}`
@@ -83,9 +83,17 @@ describe('the bridge when RabbitMQ restarts', () => {
   }, 90_000)
 
   it('answers /health 200 again once it is connected again', async () => {
-    await vi.waitFor(
-      async () => expect((await fetch(`http://localhost:${app!.port}/health`)).status).toBe(200),
-      { timeout: 30_000, interval: 500 },
-    )
-  }, 60_000)
+    const health = async () => (await fetch(`http://localhost:${app!.port}/health`)).status
+    await vi.waitFor(async () => expect(await health()).toBe(200), {
+      timeout: 30_000,
+      interval: 500,
+    })
+
+    await restartContainer(testEnv.RABBITMQ_CONTAINER_ID)
+
+    await vi.waitFor(async () => expect(await health()).toBe(200), {
+      timeout: 30_000,
+      interval: 500,
+    })
+  }, 90_000)
 })

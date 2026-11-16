@@ -1,9 +1,9 @@
 import path from 'node:path'
 import drizzle, { migrate } from '@home-on/drizzle'
+import { findFreePort } from '@home-on/test-helpers'
 import { PostgreSqlContainer } from '@testcontainers/postgresql'
 import { GenericContainer, Wait } from 'testcontainers'
 import type { TestProject } from 'vitest/node'
-import { findFreePort } from './containers.js'
 import { relations } from '../../src/db/relations/index.js'
 
 const AMQP_USER = 'test'
