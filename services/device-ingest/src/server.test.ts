@@ -33,12 +33,31 @@ type FakeDelivery = {
   properties: { headers: Record<string, unknown> }
 }
 
+type FakeWrapperConsumer = {
+  queue: string
+  onMessage: (message: FakeDelivery) => unknown
+  options: Record<string, unknown>
+  consumerTag: string | null
+}
+
+// what amqp-connection-manager 5.0.1's ChannelWrapper keeps: the setups, the consumers and the
+// current raw channel, which is replaced after every reconnect
+type FakeWrapperState = {
+  emitter: FakeEmitter
+  setups: ((channel: unknown) => unknown)[]
+  consumers: FakeWrapperConsumer[]
+  channel: FakeEmitter | undefined
+  // the channel closes on its own while the connection stays up
+  closeChannel: () => void
+}
+
 type AmqpCalls = {
   consumers: {
     queue: string
     callback: (message: FakeDelivery | null) => unknown
     cancelled: boolean
     channel: number
+    tag: string
   }[]
   prefetches: number[]
   // what the last `prefetch` call set on each raw channel, by channel number
@@ -57,8 +76,10 @@ const h = vi.hoisted(() => ({
   mqtt: undefined as unknown as FakeMqttClient,
   amqp: undefined as unknown as FakeAmqpConnection,
   rawChannels: [] as FakeEmitter[],
-  // the setup functions of every channel wrapper, re-run on each reconnect like the library does
-  setups: [] as ((channel: unknown) => unknown)[],
+  // every channel wrapper the bridge created, with the state ChannelWrapper keeps for it
+  wrappers: [] as FakeWrapperState[],
+  // how many of the next runs of the setups fail, like a broker refusing a declaration
+  failSetups: 0,
   // how many of the next `consume` calls reject
   failConsumes: 0,
   // what the bridge does on its AMQP channels, recorded for the command tests
@@ -142,11 +163,14 @@ vi.mock('mqtt', async () => {
 })
 
 vi.mock('@home-on/amqp', async () => {
-  const { EventEmitter } = await import('node:events')
+  const { EventEmitter, once } = await import('node:events')
 
-  const createRawChannel = () => {
+  const createRawChannel = (failing = false) => {
     const calls = h.amqpCalls
     const id = h.rawChannels.length
+    const guard = () => {
+      if (failing) throw new Error('setup failed')
+    }
     const reject = (message: FakeDelivery, requeue = true) => {
       calls.inFlight.delete(message)
       calls.rejected.push({ message, requeue })
@@ -154,26 +178,38 @@ vi.mock('@home-on/amqp', async () => {
     const channel = lenient(
       Object.assign(new EventEmitter(), {
         prefetch: vi.fn(async (count: number, global = false) => {
+          guard()
           calls.prefetches.push(count)
           calls.channelPrefetch[id] = { count, global }
         }),
         assertQueue: vi.fn(async (name: string, options: Record<string, unknown> = {}) => {
+          guard()
           calls.queues.push({ name, options, channel: id })
           return { queue: name }
         }),
         bindQueue: vi.fn(async (queue: string, exchange: string, pattern: string) => {
+          guard()
           calls.bindings.push({ queue, exchange, pattern, channel: id })
         }),
-        consume: vi.fn(async (queue: string, callback: never) => {
-          if (h.failConsumes > 0) {
-            h.failConsumes -= 1
-            throw new Error('consume failed')
-          }
-          calls.consumers.push({ queue, callback, cancelled: false, channel: id })
-          return { consumerTag: `tag-${calls.consumers.length}` }
-        }),
+        consume: vi.fn(
+          async (queue: string, callback: never, options?: { consumerTag?: string }) => {
+            if (h.failConsumes > 0) {
+              h.failConsumes -= 1
+              throw new Error('consume failed')
+            }
+            // like the broker: a consumer tag is unique on its channel, and a given one is used as is
+            const tag = options?.consumerTag ?? `tag-${calls.consumers.length + 1}`
+            if (calls.consumers.some((c) => c.channel === id && c.tag === tag && !c.cancelled)) {
+              throw new Error(`NOT_ALLOWED - attempt to reuse consumer tag ${tag}`)
+            }
+            calls.consumers.push({ queue, callback, cancelled: false, channel: id, tag })
+            return { consumerTag: tag }
+          },
+        ),
         cancel: vi.fn(async (tag: string) => {
-          const consumer = calls.consumers[Number(tag.replace('tag-', '')) - 1]
+          const consumer = calls.consumers.find(
+            (c) => c.channel === id && c.tag === tag && !c.cancelled,
+          )
           if (consumer) consumer.cancelled = true
         }),
         ack: vi.fn((message: FakeDelivery) => {
@@ -190,17 +226,125 @@ vi.mock('@home-on/amqp', async () => {
     return channel
   }
 
+  type RawChannel = ReturnType<typeof createRawChannel>
+
+  // like ChannelWrapper: a consumer is started on the current raw channel, and started again
+  // when the raw channel delivers a null message, which is how RabbitMQ cancels a consumer
+  const startConsumer = async (state: FakeWrapperState, consumer: FakeWrapperConsumer) => {
+    const channel = state.channel as unknown as RawChannel | undefined
+    if (!channel) return
+    const { prefetch, ...consumeOptions } = consumer.options
+    if (prefetch !== undefined) await channel.prefetch(prefetch as number, false)
+    const { consumerTag } = (await (
+      channel.consume as unknown as (...args: unknown[]) => Promise<unknown>
+    )(
+      consumer.queue,
+      (message: FakeDelivery | null) => {
+        if (message) {
+          consumer.onMessage(message)
+          return
+        }
+        consumer.consumerTag = (consumer.options.consumerTag as string | undefined) ?? null
+        if (state.channel === (channel as unknown)) {
+          startConsumer(state, consumer).catch((error) => state.emitter.emit('error', error))
+        }
+      },
+      consumeOptions,
+    )) as { consumerTag: string }
+    consumer.consumerTag = consumerTag
+  }
+
+  // runs every setup on a fresh raw channel and then the consumers, like the library does on each
+  // connect. A failing setup is only emitted as 'error' on the wrapper, and the channel is closed
+  const runSetups = async (state: FakeWrapperState) => {
+    let failing = false
+    if (h.failSetups > 0) {
+      h.failSetups -= 1
+      failing = true
+    }
+    const channel = createRawChannel(failing)
+    state.channel = channel as unknown as FakeEmitter
+    try {
+      for (const setup of [...state.setups]) await setup(channel)
+    } catch (error) {
+      state.channel = undefined
+      channel.emit('close')
+      state.emitter.emit('error', error, { name: undefined })
+      return
+    }
+    for (const consumer of [...state.consumers]) {
+      await startConsumer(state, consumer).catch((error) => state.emitter.emit('error', error))
+    }
+    state.emitter.emit('connect', { connection: {}, url: 'amqp://fake' })
+  }
+
   const createWrapper = (options?: { setup?: (channel: unknown) => unknown }) => {
+    const emitter = new EventEmitter()
+    const state: FakeWrapperState = {
+      emitter: emitter as unknown as FakeEmitter,
+      setups: options?.setup ? [options.setup] : [],
+      consumers: [],
+      channel: undefined,
+      closeChannel: () => {
+        const channel = state.channel
+        state.channel = undefined
+        state.consumers.forEach(
+          (consumer) =>
+            (consumer.consumerTag = (consumer.options.consumerTag as string | undefined) ?? null),
+        )
+        channel?.emit('close')
+        emitter.emit('close')
+      },
+    }
+    h.wrappers.push(state)
+    const cancelOnChannel = async (tag: string) => {
+      await (state.channel as unknown as RawChannel | undefined)?.cancel(tag)
+    }
     const wrapper = lenient(
-      Object.assign(new EventEmitter(), {
+      Object.assign(emitter, {
         publish: (...args: unknown[]) => h.publish(...args),
         addSetup: vi.fn(async (setup: (channel: unknown) => unknown) => {
-          h.setups.push(setup)
-          return setup(createRawChannel())
+          state.setups.push(setup)
+          // before the first connect, the pending first run takes it up
+          if (state.channel) await setup(state.channel)
         }),
-        waitForConnect: vi.fn(async () => undefined),
+        waitForConnect: vi.fn(async () => {
+          if (!state.channel) await once(emitter, 'connect')
+        }),
         close: vi.fn(async () => undefined),
-        // the library's channel wrapper can ack and cancel too
+        consume: vi.fn(
+          async (
+            queue: string,
+            onMessage: (message: FakeDelivery) => unknown,
+            options: Record<string, unknown> = {},
+          ) => {
+            const given = options.consumerTag as string | undefined
+            const consumer: FakeWrapperConsumer = {
+              queue,
+              onMessage,
+              options,
+              consumerTag: given ?? null,
+            }
+            state.consumers.push(consumer)
+            await startConsumer(state, consumer)
+            return { consumerTag: consumer.consumerTag }
+          },
+        ),
+        // a stale tag, from before a reconnect, matches no consumer and cancels nothing
+        cancel: vi.fn(async (tag: string) => {
+          const index = state.consumers.findIndex(
+            (consumer) => consumer.consumerTag === tag || consumer.options.consumerTag === tag,
+          )
+          if (index === -1) return
+          state.consumers.splice(index, 1)
+          await cancelOnChannel(tag)
+        }),
+        cancelAll: vi.fn(async () => {
+          const tags = state.consumers.map((consumer) => consumer.consumerTag)
+          state.consumers.length = 0
+          for (const tag of tags) if (tag) await cancelOnChannel(tag)
+        }),
+        // the library's channel wrapper can ack too, on whatever channel is current
         ack: vi.fn((message: FakeDelivery) => {
           h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.acked.push(message)
@@ -209,16 +353,10 @@ vi.mock('@home-on/amqp', async () => {
           h.amqpCalls.inFlight.delete(message)
           h.amqpCalls.rejected.push({ message, requeue })
         }),
-        cancelAll: vi.fn(async () => {
-          h.amqpCalls.consumers.forEach((consumer) => (consumer.cancelled = true))
-        }),
       }),
     )
-    if (options?.setup) {
-      const setup = options.setup
-      h.setups.push(setup)
-      void Promise.resolve().then(() => setup(createRawChannel()))
-    }
+    // the library sets the channel up once the connection is there
+    void Promise.resolve().then(() => runSetups(state))
     return wrapper
   }
 
@@ -235,9 +373,9 @@ vi.mock('@home-on/amqp', async () => {
         connected = next
         if (next) {
           emitter.emit('connect', { connection: {}, url: 'amqp://fake' })
-          // on every reconnect the library runs each wrapper's setup again on a fresh raw channel
+          // on every reconnect the library runs each wrapper's setups again on a fresh raw channel
           if (connectedBefore) {
-            for (const setup of [...h.setups]) void Promise.resolve(setup(createRawChannel()))
+            for (const state of [...h.wrappers]) void runSetups(state)
           }
           connectedBefore = true
         } else {
@@ -245,6 +383,7 @@ vi.mock('@home-on/amqp', async () => {
           h.amqpCalls.consumers.forEach((consumer) => (consumer.cancelled = true))
           // the broker requeues what the dead channels still held
           h.amqpCalls.inFlight.clear()
+          for (const state of h.wrappers) state.closeChannel()
           emitter.emit('disconnect', { err: new Error('connection lost') })
         }
       },
@@ -318,7 +457,8 @@ const discoverySubscriptions = () =>
 describe('the bridge', () => {
   beforeEach(async () => {
     h.rawChannels.length = 0
-    h.setups.length = 0
+    h.wrappers.length = 0
+    h.failSetups = 0
     h.failConsumes = 0
     h.amqpCalls = {
       consumers: [],
@@ -918,6 +1058,18 @@ describe('the bridge', () => {
       expect(mqttPublishes).toHaveLength(1)
     })
 
+    it('consumes again when RabbitMQ cancels the consumer', async () => {
+      const [consumer] = activeConsumers()
+      // a server cancel: the broker drops the consumer and the channel delivers a null message
+      consumer.cancelled = true
+      void consumer.callback(null)
+      await flush()
+
+      expect(activeConsumers()).toHaveLength(1)
+      await deliver(delivery(KEY, COMMAND))
+      expect(mqttPublishes).toHaveLength(1)
+    })
+
     describe('while MQTT is disconnected', () => {
       it('cancels the command consumer', async () => {
         expect(activeConsumers()).toHaveLength(1)
@@ -973,19 +1125,51 @@ describe('the bridge', () => {
         expect(h.amqpCalls.inFlight.size).toBeLessThanOrEqual(1)
       })
 
-      it('ends up consuming after a failed attempt to start the consumer', async () => {
+      it('consumes once AMQP reconnects after a failed attempt to start the consumer', async () => {
         h.mqtt.setConnected(false)
         await flush()
         expect(activeConsumers()).toHaveLength(0)
 
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+        // amqplib only fails a consume when its channel is closed, so the next channel must work
         h.failConsumes = 1
         h.mqtt.setConnected(true)
         await flush()
-        // however the bridge retries, a minute is plenty
-        await vi.advanceTimersByTimeAsync(60_000)
+        expect(h.failConsumes).toBe(0)
+
+        h.amqp.setConnected(false)
+        h.amqp.setConnected(true)
+        await flush()
 
         expect(activeConsumers()).toHaveLength(1)
+      })
+
+      it('keeps one consumer after a failed start and an MQTT drop, and cancels it on the next drop', async () => {
+        const registered = () =>
+          h.wrappers
+            .flatMap((state) => state.consumers)
+            .filter((consumer) => consumer.queue === COMMAND_QUEUE)
+        h.mqtt.setConnected(false)
+        await flush()
+
+        // the library keeps a consumer whose first start failed, so it must not be added twice
+        h.failConsumes = 1
+        h.mqtt.setConnected(true)
+        await flush()
+        expect(h.failConsumes).toBe(0)
+
+        h.mqtt.setConnected(false)
+        await flush()
+        h.mqtt.setConnected(true)
+        await flush()
+
+        expect(activeConsumers()).toHaveLength(1)
+        expect(registered().length).toBeLessThanOrEqual(1)
+
+        h.mqtt.setConnected(false)
+        await flush()
+
+        expect(activeConsumers()).toHaveLength(0)
+        expect(registered()).toHaveLength(0)
       })
 
       it('resumes consuming once MQTT is back', async () => {
@@ -1001,8 +1185,68 @@ describe('the bridge', () => {
     })
   })
 
+  describe('errors of the AMQP channel', () => {
+    it('logs an error event of the channel wrapper instead of throwing', () => {
+      expect(h.wrappers.length).toBeGreaterThan(0)
+      for (const { emitter } of h.wrappers) {
+        // an EventEmitter without a listener for 'error' throws, which would crash the process
+        expect(() => emitter.emit('error', new Error('UNIQUE_CHANNEL_FAILURE'), {})).not.toThrow()
+      }
+
+      const logged = [...h.logger.error.mock.calls, ...h.logger.warn.mock.calls]
+        .flat()
+        .map((arg) => (arg instanceof Error ? arg.message : String(arg)))
+        .join('\n')
+      expect(logged).toContain('UNIQUE_CHANNEL_FAILURE')
+    })
+  })
+
   describe('GET /health', () => {
     const health = async () => (await fetch(`http://localhost:${app.port}/health`)).status
+
+    const reconnectAmqp = async () => {
+      h.amqp.setConnected(false)
+      h.amqp.setConnected(true)
+      await flush()
+    }
+
+    it('does not answer 200 while the setup of the command channel has failed', async () => {
+      h.failSetups = 1
+      await reconnectAmqp()
+
+      // the connection is up, but the queue is not declared and nothing consumes
+      expect(h.amqp.isConnected()).toBe(true)
+      expect(await health()).not.toBe(200)
+    })
+
+    it('answers 200 again once a new channel is set up after a failed setup', async () => {
+      h.failSetups = 1
+      await reconnectAmqp()
+      expect(await health()).not.toBe(200)
+
+      await reconnectAmqp()
+
+      expect(await health()).toBe(200)
+    })
+
+    it('does not answer 200 while the command channel is closed', async () => {
+      expect(await health()).toBe(200)
+      for (const state of h.wrappers) state.closeChannel()
+      await flush()
+
+      expect(h.amqp.isConnected()).toBe(true)
+      expect(await health()).not.toBe(200)
+    })
+
+    it('answers 200 again once a new channel is set up after the channel closed', async () => {
+      for (const state of h.wrappers) state.closeChannel()
+      await flush()
+      expect(await health()).not.toBe(200)
+
+      await reconnectAmqp()
+
+      expect(await health()).toBe(200)
+    })
 
     it('answers 200 while both broker connections are up', async () => {
       expect(await health()).toBe(200)

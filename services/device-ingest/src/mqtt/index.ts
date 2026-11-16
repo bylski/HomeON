@@ -5,7 +5,7 @@ const logger = buildLogger('[MQTT]')
 
 export type MqttConnection = {
   isConnected: () => boolean
-  /** Every subscribe makes the broker send the retained messages of the topic again. */
+  /** Subscribes once; a topic the client already holds is skipped, so no retained messages are resent. */
   subscribe: (topic: string) => void
   /** Subscribes again even to a topic already subscribed, so the broker resends its retained messages. */
   resubscribe: (topic: string) => void

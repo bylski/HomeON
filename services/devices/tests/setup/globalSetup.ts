@@ -3,6 +3,7 @@ import drizzle, { migrate } from '@home-on/drizzle'
 import { PostgreSqlContainer } from '@testcontainers/postgresql'
 import { GenericContainer, Wait } from 'testcontainers'
 import type { TestProject } from 'vitest/node'
+import { findFreePort } from './containers.js'
 import { relations } from '../../src/db/relations/index.js'
 
 const AMQP_USER = 'test'
@@ -10,25 +11,32 @@ const AMQP_PASSWORD = 'test'
 
 /** Starts Postgres and RabbitMQ once per run and hands their addresses to the test workers. */
 export default async (project: TestProject) => {
+  // fixed, so restarting a container keeps the address the service connects to
+  const [postgresPort, amqpPort] = await Promise.all([findFreePort(), findFreePort()])
   const [postgres, rabbitmq] = await Promise.all([
-    new PostgreSqlContainer('postgres:17-alpine').withDatabase('devices').start(),
+    new PostgreSqlContainer('postgres:17-alpine')
+      .withDatabase('devices')
+      .withExposedPorts({ container: 5432, host: postgresPort })
+      .start(),
     // same pinned tag as the system test stack
     new GenericContainer('rabbitmq:4.1.4-alpine')
       .withEnvironment({
         RABBITMQ_DEFAULT_USER: AMQP_USER,
         RABBITMQ_DEFAULT_PASS: AMQP_PASSWORD,
       })
-      .withExposedPorts(5672)
+      .withExposedPorts({ container: 5672, host: amqpPort })
       .withWaitStrategy(Wait.forLogMessage(/Server startup complete/))
       .start(),
   ])
 
   const testEnv = {
     POSTGRES_HOST: postgres.getHost(),
-    POSTGRES_PORT: String(postgres.getPort()),
+    POSTGRES_PORT: String(postgresPort),
     POSTGRES_USER: postgres.getUsername(),
     POSTGRES_PASSWORD: postgres.getPassword(),
-    ENV_AMQP_URL: `amqp://${AMQP_USER}:${AMQP_PASSWORD}@${rabbitmq.getHost()}:${rabbitmq.getMappedPort(5672)}`,
+    POSTGRES_CONTAINER_ID: postgres.getId(),
+    RABBITMQ_CONTAINER_ID: rabbitmq.getId(),
+    ENV_AMQP_URL: `amqp://${AMQP_USER}:${AMQP_PASSWORD}@${rabbitmq.getHost()}:${amqpPort}`,
   }
 
   // the db factory reads its connection from process.env

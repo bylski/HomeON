@@ -16,7 +16,7 @@ const COMMAND_QUEUE = 'device-ingest.commands'
 const COMMAND_BINDING = 'v1.commands.#'
 // a command that waited longer is stale, and a late "switch on" is worse than a lost one (D-6)
 const COMMAND_TTL_MS = 30_000
-const RECONCILE_RETRY_DELAY_MS = 5000
+const CONSUMER_TAG = 'device-ingest.commands'
 
 /** A command message with the ways to settle it. Each settles on the channel it came from. */
 export type CommandDelivery = {
@@ -41,6 +41,8 @@ export type AmqpListeners = {
 
 export type AmqpConnection = {
   isConnected: () => boolean
+  /** The connection is up and the command channel is set up and open. */
+  isReady: () => boolean
   /** RabbitMQ stops accepting publishes, e.g. when it is low on memory. */
   isBlocked: () => boolean
   publish: (routingKey: string, content: Buffer, options: PublishOptions) => Promise<unknown>
@@ -50,14 +52,10 @@ export type AmqpConnection = {
 }
 
 export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpConnection => {
+  let blocked = false
   const connection = connectAmqp(url)
   connection.on('connect', listeners.onConnect)
-  connection.on('disconnect', () => {
-    // the channel is gone with the connection, setup hands over the next one
-    commandChannel = undefined
-    consumerTag = undefined
-    listeners.onDisconnect()
-  })
+  connection.on('disconnect', listeners.onDisconnect)
   connection.on('blocked', () => {
     blocked = true
   })
@@ -66,12 +64,10 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     listeners.onUnblocked()
   })
 
-  let wantConsuming = false
+  // set once the setup is done and cleared when the channel closes, so a failed setup stays visible
   let commandChannel: ConfirmChannel | undefined
-  let consumerTag: string | undefined
-  let reconciling = false
-  let blocked = false
-  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let registered = false
+  let changing: Promise<void> = Promise.resolve()
 
   const settle = (action: () => void, what: string, message: ConsumeMessage) => {
     try {
@@ -82,6 +78,7 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     }
   }
 
+  // a message must be settled on the channel it arrived on, and the wrapper does not hand it over
   const toDelivery = (channel: ConfirmChannel, message: ConsumeMessage): CommandDelivery => ({
     routingKey: message.fields.routingKey,
     headers: message.properties.headers ?? {},
@@ -91,56 +88,11 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
     requeue: () => settle(() => channel.nack(message, false, true), 'requeue', message),
   })
 
-  // one loop applies the wanted state, so a start and a cancel can never interleave
-  const reconcile = async () => {
-    if (reconciling) {
-      return
-    }
-    reconciling = true
-    try {
-      for (;;) {
-        const channel = commandChannel
-        if (!channel) {
-          return
-        }
-        if (wantConsuming && !consumerTag) {
-          const { consumerTag: tag } = await channel.consume(COMMAND_QUEUE, (message) => {
-            if (message) {
-              listeners.onCommand(toDelivery(channel, message))
-            } else if (channel === commandChannel) {
-              // RabbitMQ cancelled the consumer
-              consumerTag = undefined
-              void reconcile()
-            }
-          })
-          if (channel === commandChannel) {
-            consumerTag = tag
-          }
-        } else if (!wantConsuming && consumerTag) {
-          const tag = consumerTag
-          // kept until the cancel succeeded, so a failed one is tried again
-          await channel.cancel(tag)
-          if (channel === commandChannel) {
-            consumerTag = undefined
-          }
-        } else {
-          return
-        }
-      }
-    } catch (e) {
-      logger.error(`Changing the command consumer failed, trying again: ${e}`)
-      // the wanted state is checked again, so a failure never leaves the consumer in the wrong state
-      clearTimeout(retryTimer)
-      retryTimer = setTimeout(() => void reconcile(), RECONCILE_RETRY_DELAY_MS)
-    } finally {
-      reconciling = false
-    }
-  }
-
   const channel = connection.createChannel({
     json: false,
     // runs on every reconnect, on the new channel
     setup: async (rawChannel: ConfirmChannel) => {
+      commandChannel = undefined
       await declareDeadLetterTopology(rawChannel)
       rawChannel.on('return', listeners.onReturn)
       await rawChannel.assertQueue(COMMAND_QUEUE, {
@@ -155,23 +107,56 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
       // command still waiting for its MQTT ack stays unacked when the consumer is cancelled, and a
       // per-consumer limit would let the next consumer take a second one
       await rawChannel.prefetch(1, true)
+      rawChannel.once('close', () => {
+        if (commandChannel === rawChannel) {
+          commandChannel = undefined
+        }
+      })
       commandChannel = rawChannel
-      consumerTag = undefined
-      await reconcile()
     },
   })
+  // a failed setup is emitted here, and without a listener it would crash the process
+  channel.on('error', (error) => {
+    logger.error(`Command channel error: ${error}`)
+  })
+
+  const onMessage = (message: ConsumeMessage) => {
+    const rawChannel = commandChannel
+    if (rawChannel) {
+      listeners.onCommand(toDelivery(rawChannel, message))
+    }
+  }
+
+  const applyConsuming = async (wanted: boolean) => {
+    if (wanted === registered) {
+      return
+    }
+    // set before the call: the wrapper keeps a consumer whose start failed and restarts it on
+    // reconnect, so it counts as registered either way
+    registered = wanted
+    try {
+      if (wanted) {
+        await channel.consume(COMMAND_QUEUE, onMessage, { consumerTag: CONSUMER_TAG })
+      } else {
+        await channel.cancel(CONSUMER_TAG)
+      }
+    } catch (e) {
+      logger.error(`Changing the command consumer failed: ${e}`)
+    }
+  }
 
   return {
     isConnected: () => connection.isConnected(),
+    isReady: () => connection.isConnected() && commandChannel !== undefined,
     isBlocked: () => blocked,
     publish: (routingKey, content, options) =>
       channel.publish(EXCHANGE_NAME, routingKey, content, options),
-    setConsumingCommands: async (consuming) => {
-      wantConsuming = consuming
-      await reconcile()
+    // one call at a time, so a cancel cannot overtake a consume that is still starting
+    setConsumingCommands: (wanted) => {
+      changing = changing.then(() => applyConsuming(wanted))
+      return changing
     },
     close: async () => {
-      clearTimeout(retryTimer)
       await channel.close()
       await connection.close()
     },

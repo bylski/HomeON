@@ -1,10 +1,39 @@
 import { EventEmitter } from 'node:events'
 import type { ConsumeMessage } from 'amqplib'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { processMessage } from './consumer.js'
+import { processMessage, startDiscoveryConsumer } from './consumer.js'
 
 const logger = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }))
 vi.mock('@home-on/logger/index', () => ({ buildLogger: () => logger }))
+
+// only the channel wrappers matter here: the library API is replaced by what the service may use
+const amqp = vi.hoisted(() => ({ wrappers: [] as EventEmitter[] }))
+vi.mock('@home-on/amqp', async () => {
+  const { EventEmitter } = await import('node:events')
+  const createWrapper = () => {
+    const wrapper = Object.assign(new EventEmitter(), {
+      waitForConnect: vi.fn(async () => undefined),
+      addSetup: vi.fn(async () => undefined),
+      consume: vi.fn(async () => ({ consumerTag: 'tag' })),
+      cancel: vi.fn(async () => undefined),
+      cancelAll: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    })
+    amqp.wrappers.push(wrapper)
+    return wrapper
+  }
+  return {
+    EXCHANGE_NAME: 'home-on',
+    DEAD_LETTER_EXCHANGE_NAME: 'home-on.dead-letter',
+    declareDeadLetterTopology: vi.fn(async () => undefined),
+    connectAmqp: vi.fn(() =>
+      Object.assign(new EventEmitter(), {
+        createChannel: vi.fn(createWrapper),
+        close: vi.fn(async () => undefined),
+      }),
+    ),
+  }
+})
 
 const event = { device_id: 'kitchen', name: 'Kitchen', components: [] }
 
@@ -16,7 +45,8 @@ const buildMessage = (body: string): ConsumeMessage =>
   }) as unknown as ConsumeMessage
 
 // a stand-in for the amqplib channel that records how the message was settled
-const buildChannel = () => ({ ack: vi.fn(), nack: vi.fn(), reject: vi.fn() })
+const buildChannel = () =>
+  Object.assign(new EventEmitter(), { ack: vi.fn(), nack: vi.fn(), reject: vi.fn() })
 
 /** the message was given up on for good: dead-lettered rather than requeued */
 const expectDeadLettered = (channel: ReturnType<typeof buildChannel>) => {
@@ -209,6 +239,9 @@ describe('processMessage', () => {
 })
 
 describe('processMessage shutdown', () => {
+  // stop() closes the channel wrapper, which closes the channels the messages came from, so a
+  // closing channel is the signal to give up a retry loop
+
   beforeEach(() => {
     vi.useFakeTimers()
   })
@@ -217,45 +250,18 @@ describe('processMessage shutdown', () => {
     vi.useRealTimers()
   })
 
-  it('ends a retry wait without settling the message or leaving a timer', async () => {
-    const channel = { ack: vi.fn(), reject: vi.fn() }
-    const handle = vi
-      .fn()
-      .mockRejectedValue(Object.assign(new Error('down'), { code: 'ECONNREFUSED' }))
-    const controller = new AbortController()
+  const temporaryFailure = () => Object.assign(new Error('down'), { code: 'ECONNREFUSED' })
 
-    const processing = processMessage(
-      channel as never,
-      buildMessage('{}'),
-      handle,
-      controller.signal,
-    )
-    await vi.advanceTimersByTimeAsync(0)
-    controller.abort()
-    await processing
-
-    expect(vi.getTimerCount()).toBe(0)
-    expect(handle).toHaveBeenCalledTimes(1)
-    expect(channel.ack).not.toHaveBeenCalled()
-    expect(channel.reject).not.toHaveBeenCalled()
-  })
-
-  it('ends a retry loop when the channel its message came from closes', async () => {
+  it('ends a retry wait without settling the message or leaving a timer when its channel closes', async () => {
     // the broker redelivers the message on the next channel, so a loop left on the old one
     // would run next to the new loop for as long as the database is down
-    const channel = Object.assign(new EventEmitter(), { ack: vi.fn(), reject: vi.fn() })
-    const handle = vi
-      .fn()
-      .mockRejectedValue(Object.assign(new Error('down'), { code: 'ECONNREFUSED' }))
-    const controller = new AbortController()
+    const channel = buildChannel()
+    const handle = vi.fn().mockRejectedValue(temporaryFailure())
 
     let ended = false
-    const processing = processMessage(
-      channel as never,
-      buildMessage('{}'),
-      handle,
-      controller.signal,
-    ).then(() => (ended = true))
+    const processing = processMessage(channel as never, buildMessage('{}'), handle).then(
+      () => (ended = true),
+    )
     await vi.advanceTimersByTimeAsync(0)
     channel.emit('close')
     await vi.advanceTimersByTimeAsync(0)
@@ -267,9 +273,58 @@ describe('processMessage shutdown', () => {
       expect(channel.ack).not.toHaveBeenCalled()
       expect(channel.reject).not.toHaveBeenCalled()
     } finally {
-      // stops the loop of a failing run, so it does not outlive the test
-      controller.abort()
+      // lets the loop of a failing run succeed, so it does not outlive the test
+      handle.mockResolvedValue(undefined)
+      await vi.advanceTimersByTimeAsync(60_000)
       await processing
+    }
+  })
+
+  it('does not retry a failure that arrives after its channel closed', async () => {
+    const channel = buildChannel()
+    let fail!: (error: Error) => void
+    const handle = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (fail = reject)))
+      .mockResolvedValue(undefined)
+
+    let ended = false
+    const processing = processMessage(channel as never, buildMessage('{}'), handle).then(
+      () => (ended = true),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    channel.emit('close')
+    fail(temporaryFailure())
+    await vi.advanceTimersByTimeAsync(0)
+
+    try {
+      expect(ended).toBe(true)
+      expect(handle).toHaveBeenCalledTimes(1)
+      expect(channel.reject).not.toHaveBeenCalled()
+    } finally {
+      await vi.advanceTimersByTimeAsync(60_000)
+      await processing
+    }
+  })
+})
+
+describe('startDiscoveryConsumer', () => {
+  it('logs an error event of the channel wrapper instead of throwing', async () => {
+    const consumer = await startDiscoveryConsumer('amqp://fake', vi.fn())
+    try {
+      expect(amqp.wrappers.length).toBeGreaterThan(0)
+      for (const wrapper of amqp.wrappers) {
+        // an EventEmitter without a listener for 'error' throws, which would crash the process
+        expect(() => wrapper.emit('error', new Error('UNIQUE_CHANNEL_FAILURE'), {})).not.toThrow()
+      }
+
+      const logged = [...logger.error.mock.calls, ...logger.warn.mock.calls]
+        .flat()
+        .map((arg) => (arg instanceof Error ? arg.message : String(arg)))
+        .join('\n')
+      expect(logged).toContain('UNIQUE_CHANNEL_FAILURE')
+    } finally {
+      await consumer.stop()
     }
   })
 })

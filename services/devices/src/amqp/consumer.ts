@@ -33,7 +33,7 @@ const CONNECTION_TERMINATED_MESSAGE = 'Connection terminated unexpectedly'
 const MAX_CAUSE_DEPTH = 10
 
 type MessageHandler = (routingKey: string, payload: DeviceDiscoveryEvent) => Promise<void>
-type SettleChannel = Pick<Channel, 'ack' | 'reject'> & Partial<Pick<Channel, 'once' | 'off'>>
+type SettleChannel = Pick<Channel, 'ack' | 'reject'> & Pick<Channel, 'once' | 'off'>
 
 const isTemporaryError = (error: unknown): boolean => {
   let current = error
@@ -61,9 +61,9 @@ const isTemporaryError = (error: unknown): boolean => {
 }
 
 /** Resolves after `ms`, or early when the signal aborts, clearing the timer either way. */
-const sleep = (ms: number, signal?: AbortSignal) =>
+const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
-    if (signal?.aborted) {
+    if (signal.aborted) {
       resolve()
       return
     }
@@ -72,10 +72,10 @@ const sleep = (ms: number, signal?: AbortSignal) =>
       resolve()
     }
     const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
+      signal.removeEventListener('abort', onAbort)
       resolve()
     }, ms)
-    signal?.addEventListener('abort', onAbort, { once: true })
+    signal.addEventListener('abort', onAbort, { once: true })
   })
 
 const deadLetter = (channel: SettleChannel, message: ConsumeMessage, reason: string) => {
@@ -90,14 +90,13 @@ const deadLetter = (channel: SettleChannel, message: ConsumeMessage, reason: str
  * Handles one message and settles it. The message is acked only after the handler succeeds.
  * A temporary failure keeps it unacked and retries with a doubling delay, so nothing is lost
  * while Postgres restarts and the order is kept. Anything else is dead-lettered.
- * Aborting the signal ends a retry wait and leaves the message unacked, so the broker redelivers
- * it to the next consumer.
+ * A closing channel ends a retry wait and leaves the message unacked, so the broker redelivers it
+ * to the next consumer.
  */
 export const processMessage = async (
   channel: SettleChannel,
   message: ConsumeMessage,
   handle: MessageHandler,
-  signal?: AbortSignal,
 ) => {
   let payload: DeviceDiscoveryEvent
   try {
@@ -110,12 +109,11 @@ export const processMessage = async (
   // the broker redelivers the message on the next channel, so a loop must not outlive its channel
   const channelClosed = new AbortController()
   const onChannelClose = () => channelClosed.abort()
-  channel.once?.('close', onChannelClose)
-  const stop = signal ? AbortSignal.any([signal, channelClosed.signal]) : channelClosed.signal
+  channel.once('close', onChannelClose)
   try {
-    await retryUntilSettled(channel, message, payload, handle, stop)
+    await retryUntilSettled(channel, message, payload, handle, channelClosed.signal)
   } finally {
-    channel.off?.('close', onChannelClose)
+    channel.off('close', onChannelClose)
   }
 }
 
@@ -157,7 +155,6 @@ const retryUntilSettled = async (
  */
 export const startDiscoveryConsumer = async (url: string, handle: MessageHandler) => {
   const connection = connectAmqp(url)
-  const shutdown = new AbortController()
   const channelWrapper = connection.createChannel({
     // runs again on every reconnect
     setup: async (channel: Channel) => {
@@ -174,18 +171,21 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
         if (!message) {
           return
         }
-        processMessage(channel, message, handle, shutdown.signal).catch((error) => {
+        processMessage(channel, message, handle).catch((error) => {
           // the channel closed while the message was held; the broker redelivers it
           logger.error(`Could not settle message ${message.fields.routingKey}: ${error}`)
         })
       })
     },
   })
+  // a failed setup is emitted here, and without a listener it would crash the process
+  channelWrapper.on('error', (error) => {
+    logger.error(`Channel error: ${error}`)
+  })
   await channelWrapper.waitForConnect()
 
   return {
     stop: async () => {
-      shutdown.abort()
       await channelWrapper.close()
       await connection.close()
     },

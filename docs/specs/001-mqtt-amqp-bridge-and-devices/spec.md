@@ -411,6 +411,22 @@ every body anyway.
 
 Why: accepted the recommendation.
 
+## Provided by dependencies
+
+Added in the design round after the spec was locked: the dependency inventory step did not exist
+when this spec was written. Versions are the ones the lockfile pins.
+
+| Behaviour the spec needs                                                                                                           | Provided by                                                                                                                                              | Differs from what we need                                                                                                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Declare exchanges, queues and prefetch on every (re)connect (D-4, AC-2)                                                            | amqp-connection-manager 5.0.1 `createChannel({ setup })` runs every setup on each new channel ([26])                                                     | A failing setup is only emitted as `'error'` on the wrapper ([26]), which crashes Node when nothing listens                                                                                                                            |
+| Restart the command consumer after a reconnect or a server cancel, and stop it while MQTT is down (bridge consumer default, AC-11) | `ChannelWrapper.consume` keeps the consumer and re-consumes it after the setups ([26]); `ChannelWrapper.cancel` removes it so it is not restarted ([27]) | The wrapper's `prefetch` option is per consumer, so `prefetch(1, true)` stays in `setup`                                                                                                                                               |
+| At most one command in flight across a consumer restart (AC-11)                                                                    | amqplib 2.2.1 `channel.prefetch(1, true)` (global)                                                                                                       | Global prefetch is "deprecated and disabled by default starting with RabbitMQ 4.3" ([28]); see Known gaps                                                                                                                              |
+| Settle a message on the channel it arrived on (D-8, AC-9)                                                                          | amqplib `ack`/`nack` on the raw channel                                                                                                                  | The wrapper's `ack` goes to whatever channel is current ([29]), and "deliveries must be acknowledged on the same channel they were received on" ([30])                                                                                 |
+| Publish with confirm, `mandatory` and a timeout (D-5, D-7)                                                                         | `ChannelWrapper.publish(..., { persistent, mandatory, timeout })`                                                                                        | Returned messages are not exposed by the wrapper; the `'return'` listener stays on the raw channel in `setup`. Without a channel the wrapper queues publishes in memory with no limit ([22]), so telemetry checks the connection first |
+| Know when RabbitMQ blocks publishers (D-7)                                                                                         | `AmqpConnectionManager` `'blocked'`/`'unblocked'` events ([22])                                                                                          | No `isBlocked()`; the bridge keeps its own flag                                                                                                                                                                                        |
+| Replay retained discovery (D-7, AC-7)                                                                                              | mqtt 5.16.0 `unsubscribe` then `subscribe`                                                                                                               | A `subscribe` to a topic the client already holds sends no packet ([31]); `unsubscribe` forgets the topic first ([32])                                                                                                                 |
+| Ack a command only after its QoS 1 publish completes (AC-9)                                                                        | mqtt `publishAsync` resolves on PUBACK                                                                                                                   | While disconnected it stores the packet and waits instead of failing ([33]); the bridge publishes only while connected                                                                                                                 |
+
 ## Defaults chosen by the agent
 
 - **Names.** The services stay `device-ingest` (the bridge) and `devices`, as you asked. The new
@@ -538,9 +554,9 @@ Why: accepted the recommendation.
   enabled, so a Mosquitto crash loses them until the devices re-announce. Assumption: persistence
   is off by default (mosquitto.org was unreachable during research). Reading `mosquitto.conf(5)`
   would confirm it. Unchanged by this feature.
-- **Reconnects are untested.** Reconnect after a RabbitMQ or Postgres restart relies on the client
-  libraries. No test restarts a container, because Testcontainers may remap the port. The check is
-  a manual `docker restart` of each on the system stack.
+- **Reconnects are tested per service, not on the whole stack.** Integration tests restart RabbitMQ
+  under the bridge and stop Postgres under `devices`, on fixed host ports. A restart of the system
+  stack's containers is still only checked by hand.
 - **Fresh RabbitMQ (D-4 C).** On a first install or a wiped RabbitMQ volume, a discovery the bridge
   publishes before `devices` has ever declared its queue is returned. It reaches `devices` with
   the next replay, within the retry timer's delay (up to 5 minutes), or sooner if the device
@@ -554,6 +570,10 @@ Why: accepted the recommendation.
   that it is declared.
 - **Latency.** It is measured only for discovery (AC-20), and on the development PC, not the Pi.
   Command latency is measured once a command producer exists.
+- **Global prefetch on RabbitMQ 4.3+.** "At most one command in flight" relies on a channel-wide
+  prefetch, which RabbitMQ 4.3 deprecates and disables by default ([28]). The pinned image is 4.1,
+  so nothing breaks today, but upgrading RabbitMQ needs either the deprecated feature allowed or a
+  different way to hold back the next command.
 - **RAM.** RabbitMQ's RAM use, the D-10 limits and the two Node services' memory are unmeasured on
   the Pi.
 
@@ -603,3 +623,11 @@ Why: accepted the recommendation.
 [23]: https://github.com/amqp-node/amqplib/blob/0bf17a010d2ecd4ef79d01998cd83224e68312c7/CHANGELOG.md 'amqplib CHANGELOG v0.10.6: “Use a frame_max of 131072 by default for RabbitMQ 4.1.0 compatibility”'
 [24]: https://www.postgresql.org/docs/current/sql-insert.html 'PostgreSQL INSERT: “all rows will be locked when the”'
 [25]: https://hub.docker.com/_/rabbitmq 'rabbitmq Docker image: “which defaults to the hostname”'
+[26]: https://github.com/jwalton/node-amqp-connection-manager/blob/8ee602835c4ef457a510ac5ff3476c102f0d7556/src/ChannelWrapper.ts#L436-L446 'amqp-connection-manager ChannelWrapper.ts: “this._consumers.map((c) => this._reconnectConsumer(c))”'
+[27]: https://github.com/jwalton/node-amqp-connection-manager/blob/8ee602835c4ef457a510ac5ff3476c102f0d7556/src/ChannelWrapper.ts#L833-L843 'amqp-connection-manager ChannelWrapper.ts: “this._consumers.splice(idx, 1);”'
+[28]: https://www.rabbitmq.com/docs/consumer-prefetch 'RabbitMQ consumer prefetch: “deprecated and disabled by default starting with RabbitMQ 4.3”'
+[29]: https://github.com/jwalton/node-amqp-connection-manager/blob/8ee602835c4ef457a510ac5ff3476c102f0d7556/src/ChannelWrapper.ts#L846-L849 'amqp-connection-manager ChannelWrapper.ts: “this._channel?.ack(message, allUpTo);”'
+[30]: https://www.rabbitmq.com/docs/confirms 'RabbitMQ confirms: “deliveries must be acknowledged on the same channel they were received on”'
+[31]: https://github.com/mqttjs/MQTT.js/blob/1019eff7bffbef34b30d6260d46a6c2b1bb23f0a/src/lib/client.ts#L1494-L1497 'MQTT.js client.ts: “this._resubscribeTopics[topic].qos < subOptions.qos ||”'
+[32]: https://github.com/mqttjs/MQTT.js/blob/1019eff7bffbef34b30d6260d46a6c2b1bb23f0a/src/lib/client.ts#L1779-L1782 'MQTT.js client.ts: “delete this._resubscribeTopics[topic2]”'
+[33]: https://github.com/mqttjs/MQTT.js/blob/1019eff7bffbef34b30d6260d46a6c2b1bb23f0a/src/lib/client.ts#L2419-L2422 'MQTT.js client.ts: “client not connected. Storing packet offline.”'

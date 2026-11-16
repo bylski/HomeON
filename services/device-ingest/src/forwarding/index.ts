@@ -48,7 +48,7 @@ export const startForwarding = (amqpUrl: string) => {
   void amqp.setConsumingCommands(mqtt.isConnected())
 
   return {
-    isHealthy: () => mqtt.isConnected() && amqp.isConnected(),
+    isHealthy: () => mqtt.isConnected() && amqp.isReady(),
     stop: async () => {
       replay.stop()
       // a command published to MQTT must be acked before its channel closes, or it is delivered again

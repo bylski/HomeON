@@ -1,5 +1,6 @@
 import { GenericContainer, Wait } from 'testcontainers'
 import type { TestProject } from 'vitest/node'
+import { findFreePort } from './containers.js'
 
 const AMQP_USER = 'test'
 const AMQP_PASSWORD = 'test'
@@ -12,6 +13,8 @@ const MOSQUITTO_CONF = 'listener 1883\nallow_anonymous true\n'
  * bridge has no database, so there is no Postgres here.
  */
 export default async (project: TestProject) => {
+  // fixed, so restarting the broker keeps the address the bridge connects to
+  const amqpPort = await findFreePort()
   const [mosquitto, rabbitmq] = await Promise.all([
     new GenericContainer('eclipse-mosquitto:2')
       .withCopyContentToContainer([
@@ -25,7 +28,7 @@ export default async (project: TestProject) => {
         RABBITMQ_DEFAULT_USER: AMQP_USER,
         RABBITMQ_DEFAULT_PASS: AMQP_PASSWORD,
       })
-      .withExposedPorts(5672)
+      .withExposedPorts({ container: 5672, host: amqpPort })
       .withWaitStrategy(Wait.forLogMessage(/Server startup complete/))
       .start(),
   ])
@@ -35,7 +38,8 @@ export default async (project: TestProject) => {
     ENV_MQTT_PORT: String(mosquitto.getMappedPort(1883)),
     ENV_MQTT_USERNAME: 'test',
     ENV_MQTT_PASSWORD: 'test',
-    ENV_AMQP_URL: `amqp://${AMQP_USER}:${AMQP_PASSWORD}@${rabbitmq.getHost()}:${rabbitmq.getMappedPort(5672)}`,
+    RABBITMQ_CONTAINER_ID: rabbitmq.getId(),
+    ENV_AMQP_URL: `amqp://${AMQP_USER}:${AMQP_PASSWORD}@${rabbitmq.getHost()}:${amqpPort}`,
   })
 
   return async () => {
