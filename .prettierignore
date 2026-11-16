@@ -6,3 +6,5 @@ package-lock.json
 services/*/drizzle
 # written by the firmware tests
 firmware/test/snapshots
+# personal Claude Code settings: rewritten by the tool on every approval and kept out of git
+.claude/settings.local.json

@@ -99,6 +99,8 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
 
   // the manager opens no new channel while the connection stays up, so a failed setup of ours
   // would leave the consumer on a half-set-up channel. The delay keeps a persistent failure from spinning
+  // one warning per failed setup, not one per delivery that arrives meanwhile
+  let notSetUpLogged = false
   const reconnectLater = () => {
     if (stopped || reconnectTimer) {
       return
@@ -141,6 +143,7 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
         await setupChannel(rawChannel)
       } catch (e) {
         logger.error(`Setting up the command channel failed, reconnecting: ${e}`)
+        notSetUpLogged = false
         reconnectLater()
         throw e
       }
@@ -156,10 +159,13 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
       listeners.onCommand(toDelivery(commandChannel, message))
       return
     }
-    // the library starts the consumer even after a failed setup, and a command must not vanish
-    logger.warn(`Command ${message.fields.routingKey} arrived on a channel that is not set up`)
-    // synchronous, so the wrapper's current channel is the one that delivered the message
-    channel.nack(message, false, true)
+    // the library starts the consumer even after a failed setup. Requeueing would make RabbitMQ
+    // redeliver at once in a loop, so the command stays unsettled: the reconnect that is already
+    // scheduled closes this channel and RabbitMQ requeues it, where its TTL still applies
+    if (!notSetUpLogged) {
+      logger.warn(`Commands arrive on a channel that is not set up, waiting for the reconnect`)
+      notSetUpLogged = true
+    }
   }
 
   const applyConsuming = async (wanted: boolean) => {

@@ -210,19 +210,42 @@ const buildMessage = (body: string): ConsumeMessage =>
     properties: { headers: { device_id: 'kitchen' } },
   }) as unknown as ConsumeMessage
 
-// a stand-in for the amqplib channel that records how the message was settled
-const buildChannel = () =>
-  Object.assign(new EventEmitter(), { ack: vi.fn(), nack: vi.fn(), reject: vi.fn() })
+type Settlement = 'acked' | 'dead-lettered' | 'requeued' | 'unsettled'
 
-/** the message was given up on for good: dead-lettered rather than requeued */
-const expectDeadLettered = (channel: ReturnType<typeof buildChannel>) => {
-  expect(channel.ack).not.toHaveBeenCalled()
-  const requeues = [
-    ...channel.nack.mock.calls.map(([, , requeue]) => requeue),
-    ...channel.reject.mock.calls.map(([, requeue]) => requeue),
-  ]
-  expect(requeues).toHaveLength(1)
-  expect(requeues[0]).toBe(false)
+// a stand-in for the amqplib channel that keeps how every message was settled as state, the way
+// a broker would see it: a rejection without requeue is a dead-letter, one with requeue is a requeue
+const buildChannel = () => {
+  const settlements: { message: ConsumeMessage; kind: Exclude<Settlement, 'unsettled'> }[] = []
+  // what the service tried, including what a closed channel refused
+  const attempts: { message: ConsumeMessage; kind: Exclude<Settlement, 'unsettled'> }[] = []
+  let closed = false
+  const settle = (message: ConsumeMessage, kind: Exclude<Settlement, 'unsettled'>) => {
+    attempts.push({ message, kind })
+    if (closed) throw new Error('Channel closed')
+    settlements.push({ message, kind })
+  }
+  return Object.assign(new EventEmitter(), {
+    ack: (message: ConsumeMessage) => settle(message, 'acked'),
+    nack: (message: ConsumeMessage, _allUpTo = false, requeue = true) =>
+      settle(message, requeue ? 'requeued' : 'dead-lettered'),
+    reject: (message: ConsumeMessage, requeue = true) =>
+      settle(message, requeue ? 'requeued' : 'dead-lettered'),
+    /** every settlement the broker received, in order */
+    settlements,
+    attempts,
+    /** from now on settling throws, as on a channel that closed */
+    closeSettling: () => {
+      closed = true
+    },
+    /** how the message stands: the last settlement it got, or unsettled */
+    settlementOf: (message: ConsumeMessage): Settlement =>
+      [...settlements].reverse().find((entry) => entry.message === message)?.kind ?? 'unsettled',
+  })
+}
+
+/** the message was given up on for good: dead-lettered once, rather than requeued */
+const expectDeadLettered = (channel: ReturnType<typeof buildChannel>, message: ConsumeMessage) => {
+  expect(channel.settlements).toEqual([{ message, kind: 'dead-lettered' }])
 }
 
 const connectionError = (code: string) => Object.assign(new Error(code), { code })
@@ -244,43 +267,46 @@ describe('processMessage', () => {
     await processMessage(channel as never, message, handle)
 
     expect(handle).toHaveBeenCalledWith('v1.discovery.kitchen', event)
-    expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message)
+    expect(channel.settlements).toEqual([{ message, kind: 'acked' }])
   })
 
   it('does not ack before the handler has finished', async () => {
     const channel = buildChannel()
+    const message = buildMessage(JSON.stringify(event))
     let finish!: () => void
     const handle = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
 
-    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    const processing = processMessage(channel as never, message, handle)
     await vi.advanceTimersByTimeAsync(0)
-    expect(channel.ack).not.toHaveBeenCalled()
+    expect(channel.settlementOf(message)).toBe('unsettled')
 
     finish()
     await processing
-    expect(channel.ack).toHaveBeenCalledTimes(1)
+    expect(channel.settlements).toEqual([{ message, kind: 'acked' }])
   })
 
   it('dead-letters a body that is not JSON without calling the handler', async () => {
     const channel = buildChannel()
+    const message = buildMessage('not json')
     const handle = vi.fn()
 
-    await processMessage(channel as never, buildMessage('not json'), handle)
+    await processMessage(channel as never, message, handle)
 
     expect(handle).not.toHaveBeenCalled()
-    expectDeadLettered(channel)
+    expectDeadLettered(channel, message)
   })
 
   it('dead-letters a message the database rejects without retrying it', async () => {
     const channel = buildChannel()
+    const message = buildMessage(JSON.stringify(event))
     const handle = vi.fn().mockRejectedValue(connectionError('22001'))
 
-    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    const processing = processMessage(channel as never, message, handle)
     await vi.advanceTimersByTimeAsync(60_000)
     await processing
 
     expect(handle).toHaveBeenCalledTimes(1)
-    expectDeadLettered(channel)
+    expectDeadLettered(channel, message)
   })
 
   describe.each([
@@ -297,65 +323,60 @@ describe('processMessage', () => {
   ])('a temporary failure with code %s', (code) => {
     it('keeps the message unacked, retries after 1 s and stores it once the handler succeeds', async () => {
       const channel = buildChannel()
+      const message = buildMessage(JSON.stringify(event))
       const handle = vi
         .fn()
         .mockRejectedValueOnce(connectionError(code))
         .mockResolvedValue(undefined)
 
-      const processing = processMessage(
-        channel as never,
-        buildMessage(JSON.stringify(event)),
-        handle,
-      )
+      const processing = processMessage(channel as never, message, handle)
       await vi.advanceTimersByTimeAsync(999)
       expect(handle).toHaveBeenCalledTimes(1)
-      expect(channel.ack).not.toHaveBeenCalled()
-      expect(channel.nack).not.toHaveBeenCalled()
-      expect(channel.reject).not.toHaveBeenCalled()
+      expect(channel.settlementOf(message)).toBe('unsettled')
 
       await vi.advanceTimersByTimeAsync(1)
       await processing
 
       expect(handle).toHaveBeenCalledTimes(2)
-      expect(channel.ack).toHaveBeenCalledTimes(1)
+      expect(channel.settlements).toEqual([{ message, kind: 'acked' }])
     })
   })
 
   it('retries a connection that the pool reports terminated, which carries no code', async () => {
     const channel = buildChannel()
+    const message = buildMessage(JSON.stringify(event))
     const handle = vi
       .fn()
       .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
       .mockResolvedValue(undefined)
 
-    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    const processing = processMessage(channel as never, message, handle)
     await vi.advanceTimersByTimeAsync(999)
     expect(handle).toHaveBeenCalledTimes(1)
-    expect(channel.reject).not.toHaveBeenCalled()
-    expect(channel.nack).not.toHaveBeenCalled()
+    expect(channel.settlementOf(message)).toBe('unsettled')
 
     await vi.advanceTimersByTimeAsync(1)
     await processing
 
     expect(handle).toHaveBeenCalledTimes(2)
-    expect(channel.ack).toHaveBeenCalledTimes(1)
+    expect(channel.settlements).toEqual([{ message, kind: 'acked' }])
   })
 
   it('does not dead-letter a stored message when the ack fails because the channel closed', async () => {
     const channel = buildChannel()
-    channel.ack.mockImplementation(() => {
-      throw new Error('Channel closed')
-    })
+    const message = buildMessage(JSON.stringify(event))
+    channel.closeSettling()
     const handle = vi.fn().mockResolvedValue(undefined)
     logger.error.mockClear()
 
-    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    const processing = processMessage(channel as never, message, handle)
     // whether the failure surfaces to the caller is the implementation's choice
     await processing.catch(() => undefined)
     await vi.advanceTimersByTimeAsync(60_000)
 
-    expect(channel.reject).not.toHaveBeenCalled()
-    expect(channel.nack).not.toHaveBeenCalled()
+    expect(channel.settlementOf(message)).toBe('unsettled')
+    // the only thing it tried was the ack; it never fell back to dead-lettering or requeueing
+    expect(channel.attempts.every((attempt) => attempt.kind === 'acked')).toBe(true)
     const logged = [...logger.error.mock.calls, ...logger.warn.mock.calls].flat().join('\n')
     expect(logged).not.toContain('Dead-lettering')
   })
@@ -365,19 +386,21 @@ describe('processMessage', () => {
     const wrapped = new Error('Failed query', { cause: connectionError('57P01') })
     const handle = vi.fn().mockRejectedValueOnce(wrapped).mockResolvedValue(undefined)
 
-    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    const message = buildMessage(JSON.stringify(event))
+    const processing = processMessage(channel as never, message, handle)
     await vi.advanceTimersByTimeAsync(1000)
     await processing
 
     expect(handle).toHaveBeenCalledTimes(2)
-    expect(channel.ack).toHaveBeenCalledTimes(1)
+    expect(channel.settlements).toEqual([{ message, kind: 'acked' }])
   })
 
   it('doubles the delay after every failure up to 30 s', async () => {
     const channel = buildChannel()
+    const message = buildMessage(JSON.stringify(event))
     const handle = vi.fn().mockRejectedValue(connectionError('ECONNREFUSED'))
 
-    const processing = processMessage(channel as never, buildMessage(JSON.stringify(event)), handle)
+    const processing = processMessage(channel as never, message, handle)
     await vi.advanceTimersByTimeAsync(0)
 
     // delays between attempts: 1, 2, 4, 8, 16, then capped at 30
@@ -393,14 +416,12 @@ describe('processMessage', () => {
     }
 
     // the message is still held, never acked or given up on
-    expect(channel.ack).not.toHaveBeenCalled()
-    expect(channel.nack).not.toHaveBeenCalled()
-    expect(channel.reject).not.toHaveBeenCalled()
+    expect(channel.attempts).toEqual([])
 
     handle.mockResolvedValue(undefined)
     await vi.advanceTimersByTimeAsync(30_000)
     await processing
-    expect(channel.ack).toHaveBeenCalledTimes(1)
+    expect(channel.settlements).toEqual([{ message, kind: 'acked' }])
   })
 })
 
@@ -436,8 +457,7 @@ describe('processMessage shutdown', () => {
       expect(ended).toBe(true)
       expect(vi.getTimerCount()).toBe(0)
       expect(handle).toHaveBeenCalledTimes(1)
-      expect(channel.ack).not.toHaveBeenCalled()
-      expect(channel.reject).not.toHaveBeenCalled()
+      expect(channel.attempts).toEqual([])
     } finally {
       // lets the loop of a failing run succeed, so it does not outlive the test
       handle.mockResolvedValue(undefined)
@@ -466,7 +486,7 @@ describe('processMessage shutdown', () => {
     try {
       expect(ended).toBe(true)
       expect(handle).toHaveBeenCalledTimes(1)
-      expect(channel.reject).not.toHaveBeenCalled()
+      expect(channel.attempts).toEqual([])
     } finally {
       await vi.advanceTimersByTimeAsync(60_000)
       await processing

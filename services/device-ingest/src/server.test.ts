@@ -1166,24 +1166,6 @@ describe('the bridge', () => {
       expect(mqttPublishes).toHaveLength(1)
     })
 
-    it('logs and requeues, on the channel it came from, a command delivered while its channel setup failed', async () => {
-      // the library keeps the channel open and still starts the consumer after a failed setup
-      h.failSetupsKeepOpen = 1
-      h.amqp.setConnected(false)
-      h.amqp.setConnected(true)
-      await flush()
-      expect(activeConsumers()).toHaveLength(1)
-      Object.values(h.logger).forEach((log) => log.mockClear())
-
-      const message = delivery(KEY, COMMAND)
-      await deliver(message)
-
-      expect(mqttPublishes).toHaveLength(0)
-      expect(isAcked(message)).toBe(false)
-      expect(h.amqpCalls.rejected).toContainEqual({ message, requeue: true })
-      expect(h.logger.error.mock.calls.length + h.logger.warn.mock.calls.length).toBeGreaterThan(0)
-    })
-
     it('consumes again when RabbitMQ cancels the consumer', async () => {
       const [consumer] = activeConsumers()
       // a server cancel: the broker drops the consumer and the channel delivers a null message
@@ -1251,6 +1233,42 @@ describe('the bridge', () => {
         expect(h.amqp.reconnect).toHaveBeenCalledTimes(3)
         await deliver(delivery(KEY, COMMAND))
         expect(mqttPublishes).toHaveLength(1)
+      })
+
+      it('leaves a command delivered while no channel is set up unsettled, and gets it again after the reconnect', async () => {
+        // the library keeps the channel open and still starts the consumer after a failed setup
+        await failNextSetup()
+        expect(activeConsumers()).toHaveLength(1)
+        Object.values(h.logger).forEach((log) => log.mockClear())
+
+        // settling it, requeued or not, would make RabbitMQ hand it out again at once, in a loop
+        const message = delivery(KEY, COMMAND)
+        await deliver(message)
+        for (const extra of [delivery(KEY, COMMAND), delivery(KEY, COMMAND)]) {
+          h.amqpCalls.inFlight.set(extra, { channel: 0, consumer: 0 })
+          void activeConsumers().at(-1)!.callback(extra)
+          await flush()
+        }
+
+        expect(mqttPublishes).toHaveLength(0)
+        expect(h.amqpCalls.acked).toEqual([])
+        expect(h.amqpCalls.rejected).toEqual([])
+        expect(h.amqpCalls.inFlight.has(message)).toBe(true)
+        // logged at most once for the failed setup, not once per delivery
+        expect(h.logger.error.mock.calls.length + h.logger.warn.mock.calls.length).toBeLessThan(2)
+
+        await vi.advanceTimersByTimeAsync(RETRY_MS)
+        await flush()
+        expect(h.amqp.reconnect).toHaveBeenCalledTimes(1)
+
+        // the broker requeued what the old channel held and hands it out again
+        expect(h.amqpCalls.inFlight.has(message)).toBe(false)
+        await deliver(message)
+        expect(mqttPublishes).toHaveLength(1)
+        expect(mqttPublishes[0].topic).toBe(TOPIC)
+        expect(mqttPublishes[0].body).toEqual(COMMAND)
+        await finishAll()
+        expect(isAcked(message)).toBe(true)
       })
 
       it('does not ask for a reconnect when the whole connection dropped and came back', async () => {

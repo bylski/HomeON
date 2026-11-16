@@ -171,6 +171,11 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
   }
   // the wrapper's consume callback does not hand over its channel, which settling needs
   let rawChannel: Channel | undefined
+  // the wrapper reports connected even after a setup failed, so health waits for one that worked
+  let setUp: () => void
+  const firstSetup = new Promise<void>((resolve) => {
+    setUp = resolve
+  })
   const channelWrapper = connection.createChannel({
     // runs again on every reconnect
     setup: async (channel: Channel) => {
@@ -185,6 +190,7 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
         await channel.bindQueue(DISCOVERY_QUEUE_NAME, EXCHANGE_NAME, DISCOVERY_BINDING_KEY)
         // one at a time keeps the order and lets a retry hold the queue while Postgres is down
         await channel.prefetch(1)
+        setUp()
       } catch (error) {
         logger.error(`Setting up the channel failed, reconnecting: ${error}`)
         reconnectLater()
@@ -196,7 +202,7 @@ export const startDiscoveryConsumer = async (url: string, handle: MessageHandler
   channelWrapper.on('error', (error) => {
     logger.error(`Channel error: ${error}`)
   })
-  await channelWrapper.waitForConnect()
+  await firstSetup
   // the wrapper starts this consumer again after a server cancel and after every reconnect
   await channelWrapper.consume(DISCOVERY_QUEUE_NAME, (message) => {
     if (!rawChannel) {
