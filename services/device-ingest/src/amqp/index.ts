@@ -180,6 +180,10 @@ export const connectBridgeAmqp = (url: string, listeners: AmqpListeners): AmqpCo
         await channel.consume(COMMAND_QUEUE, onMessage, { consumerTag: CONSUMER_TAG })
       } else {
         await channel.cancel(CONSUMER_TAG)
+        // the wrapper sends no cancel while RabbitMQ has not answered the start of the consumer yet,
+        // which would leave it running. The channel sends this one after the start, and cancelling a
+        // consumer that is already gone does nothing
+        await commandChannel?.cancel(CONSUMER_TAG)
       }
     } catch (e) {
       logger.error(`Changing the command consumer failed: ${e}`)

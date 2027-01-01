@@ -511,6 +511,8 @@ when this spec was written. Versions are the ones the lockfile pins.
     body fails the schema is rejected to the dead-letter queue, and its body is logged.
   - While MQTT is disconnected, the bridge cancels its command consumer and resumes once MQTT is
     back. The commands wait in RabbitMQ (where D-6 expires them), not in Node memory.
+    This also holds when MQTT drops while RabbitMQ has not confirmed the consumer yet. The library
+    sends no cancel then, so the bridge sends one on the channel itself.
 - **Commands without ID headers.** A command with missing ID headers is accepted, because the
   routing key is authoritative and only headers that disagree with it are dead-lettered.
 - **Commands delivered while MQTT is down.** A command delivered while MQTT is already
