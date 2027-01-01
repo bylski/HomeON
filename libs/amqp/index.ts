@@ -26,9 +26,18 @@ export const declareDeadLetterTopology = async (channel: DeclareChannel) => {
   await channel.bindQueue(DEAD_LETTER_QUEUE_NAME, DEAD_LETTER_EXCHANGE_NAME, '')
 }
 
+// only the message or the code: the whole error or the event may carry the url with the password.
+// Node reports a refused connection to a name with several addresses without a message
+const describeFailure = ({ message, code }: Error & { code?: unknown }) =>
+  message || String(code ?? 'unknown reason')
+
 export const connectAmqp = (url: string): AmqpConnectionManager => {
   const connection = amqp.connect([url])
   connection.on('connect', () => logger.info('connected to RabbitMQ'))
+  // repeated on every attempt, and the only sign of e.g. a wrong password
+  connection.on('connectFailed', ({ err }) =>
+    logger.error(`could not connect to RabbitMQ: ${describeFailure(err)}`),
+  )
   connection.on('disconnect', ({ err }) =>
     logger.warn(`disconnected from RabbitMQ: ${err?.message}`),
   )
