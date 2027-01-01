@@ -494,6 +494,10 @@ when this spec was written. Versions are the ones the lockfile pins.
 - **Bridge subscriptions.** The bridge subscribes on MQTT only to discovery and telemetry. It never
   subscribes to the commands topics, so a command it publishes on MQTT cannot come back as a
   command message (AC-21).
+- **Discovery that names another device (added after the review of the finished branch).** The
+  bridge drops a discovery whose topic device ID differs from the payload's `device_id`, and logs
+  it. `devices` stores by the payload's ID, so without the check one device could overwrite the
+  entry of another.
 - **Bridge consumer.** The bridge consumes commands with a prefetch of 1, so at most one command
   is handed to MQTT at a time. It publishes a command only while MQTT is connected, and acks it
   only after the MQTT QoS 1 publish completes. It publishes with retain off, because commands are
@@ -589,6 +593,7 @@ when this spec was written. Versions are the ones the lockfile pins.
 | AC-22 | `devices` reports healthy only after it has declared its exchanges and queue                                                                                                                                                                                | integration       | `services/devices/tests/integration/discovery.int.test.ts`                                                                                                                                          |
 | AC-23 | On the compose stack, RabbitMQ reports the configured memory watermark and free-disk limit                                                                                                                                                                  | system            | `tests/system/rabbitmq.system.test.ts`                                                                                                                                                              |
 | AC-24 | Started while the database is missing, not migrated or refuses the password, `devices` consumes nothing and dead-letters nothing. It stores the waiting discoveries once the database is usable                                                             | integration       | `services/devices/tests/integration/startup.int.test.ts`                                                                                                                                            |
+| AC-25 | A discovery whose payload names another device than its topic is logged and never published                                                                                                                                                                 | unit              | `services/device-ingest/src/server.test.ts`                                                                                                                                                         |
 
 ## Known gaps
 

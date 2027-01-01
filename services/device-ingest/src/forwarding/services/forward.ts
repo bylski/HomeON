@@ -71,10 +71,18 @@ export const createForwarder = (amqp: AmqpConnection, replay: Replay) => {
       return
     }
 
+    let payload
     try {
-      validateBaseTopicEvent(mapped.prefix, JSON.parse(content.toString()))
+      payload = validateBaseTopicEvent(mapped.prefix, JSON.parse(content.toString()))
     } catch (e) {
       logger.error(`Invalid payload for topic ${topic} - message not handled, error: ${e}`)
+      return
+    }
+    // consumers trust the payload's id, so a device could overwrite the entry of another one
+    if ('device_id' in payload && payload.device_id !== mapped.headers.device_id) {
+      logger.error(
+        `Payload for topic ${topic} names another device, ${payload.device_id} - message not handled.`,
+      )
       return
     }
 

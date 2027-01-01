@@ -15,7 +15,8 @@ them. Shared names and the dead-letter setup live in `libs/amqp`.
 ## Headers and properties
 
 - Headers: `device_id`, plus `component_id` and `command` where the topic has them. They are taken
-  from the topic, never from the payload.
+  from the topic, never from the payload. The bridge drops a discovery whose payload names another
+  device than its topic, so consumers may trust the payload's ID.
 - On the way back to MQTT the routing key is authoritative. A command whose headers disagree with
   its routing key is dead-lettered.
 - Properties: `content_type` `application/json`, `type` set to the topic's event segment

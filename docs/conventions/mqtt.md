@@ -14,6 +14,8 @@ home-on/v1/<event-type>/<device_id>[/<component_id>[/<command>]]
 
 - The root segment `home-on` is kebab-case. `device_id`, `component_id` and command names are
   snake_case, the same as the IDs in the schemas.
+- The `device_id` in a discovery payload must equal the one in its topic. The backend drops the
+  event otherwise.
 - The version segment (`v1`) changes only on breaking contract changes, so old firmware keeps
   working on its old topics during a migration.
 - Backend subscriptions support the `#` wildcard but not `+`.

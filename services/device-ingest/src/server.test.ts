@@ -619,6 +619,17 @@ describe('the bridge', () => {
       expect(h.publish).toHaveBeenCalledTimes(1)
     })
 
+    it('logs a discovery that names another device than its topic and publishes nothing', async () => {
+      await receive('home-on/v1/discovery/esp1', { ...DISCOVERY, device_id: 'esp2' })
+
+      expect(h.publish).not.toHaveBeenCalled()
+      const logged = h.logger.error.mock.calls.flat().join('\n')
+      expect(logged).toContain('home-on/v1/discovery/esp1')
+      expect(logged).toContain('esp2')
+      await receive(...discovery('esp1'))
+      expect(h.publish).toHaveBeenCalledTimes(1)
+    })
+
     it('logs a telemetry that fails its schema and publishes nothing', async () => {
       await receive('home-on/v1/telemetry/esp1/dist', { id: 'dist' })
       await receive('home-on/v1/telemetry/esp1/dist', 'not json')
