@@ -1,28 +1,41 @@
 import { setTimeout as sleep } from 'node:timers/promises'
+import { DrizzleQueryError } from '@home-on/drizzle'
 import { buildLogger } from '@home-on/logger/index'
-import db from './index.js'
+import { connectDatabase } from './index.js'
 import { relations } from './relations/index.js'
 
 const logger = buildLogger('[Db]')
 
 const INITIAL_RETRY_DELAY_MS = 1000
 const MAX_RETRY_DELAY_MS = 30_000
+// long enough for a Postgres that is busy starting up on slow hardware
+const CHECK_TIMEOUT_MS = 10_000
 
-/** Selects every column the code knows, so a missing migration fails it like a missing database does. */
+/**
+ * Selects every column the code knows, so a missing migration fails it like a missing database does.
+ * It uses connections of its own: a server that never answers needs a time limit, but on the shared
+ * pool the limit would also fail requests that only wait for a free connection under load.
+ */
 const checkDatabase = async () => {
-  for (const { table } of Object.values(relations)) {
-    await db.select().from(table).limit(0)
+  const db = connectDatabase({
+    connectionTimeoutMillis: CHECK_TIMEOUT_MS,
+    query_timeout: CHECK_TIMEOUT_MS,
+  })
+  try {
+    for (const { table } of Object.values(relations)) {
+      await db.select().from(table).limit(0)
+    }
+  } finally {
+    // not awaited, because a server that stopped answering may never confirm the end
+    db.$client.end().catch(() => {})
   }
 }
 
 /** The database layer wraps the driver's error, whose message names the actual problem. */
 const describeError = (error: unknown) => {
-  let root = error
-  while (root instanceof Error && root.cause) {
-    root = root.cause
-  }
-  const { message, code } = root as { message?: string; code?: string }
-  return [code, message].filter(Boolean).join(' ') || String(root)
+  const reason = error instanceof DrizzleQueryError ? error.cause : error
+  const { message, code } = reason as { message?: string; code?: string }
+  return [code, message].filter(Boolean).join(' ') || String(reason)
 }
 
 /**

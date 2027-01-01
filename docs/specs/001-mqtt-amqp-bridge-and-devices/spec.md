@@ -375,9 +375,12 @@ dead-lettered every discovery. This changes A:
 
 - **At startup** `devices` checks that the database is reachable and has every table and column the
   code uses. Until it has, the service logs the reason and checks again after 1 s, 2 s, 4 s and so on
-  up to 30 s. It connects to RabbitMQ and opens its HTTP port only afterwards, so discoveries wait in
-  their queue. On a first install the queue does not exist yet either, and the gap "Fresh RabbitMQ"
-  applies until the service has started.
+  up to 30 s. A server that takes the connection but does not answer within 10 s counts as not
+  reachable. That limit applies to the check only, since on the shared pool it would also fail
+  requests that wait for a free connection under load. The service connects to RabbitMQ and opens
+  its HTTP port only once the check passes, so discoveries wait in their queue. On a first install
+  the queue does not exist yet either, and the gap "Fresh RabbitMQ" applies until the service has
+  started.
 - **While running**, a missing table (`42P01`) or column (`42703`), a missing database (`3D000`), a
   read-only database (`25006`) and a refused login (`28P01`, `28000`) count as temporary. None of
   them depends on the message, and no other message could be stored either.
@@ -612,7 +615,7 @@ when this spec was written. Versions are the ones the lockfile pins.
 | AC-21 | A message on a `home-on/v1/commands/` topic is never published to AMQP by the bridge                                                                                                                                                                        | unit              | `services/device-ingest/src/server.test.ts`                                                                                                                                                         |
 | AC-22 | `devices` reports healthy only after it has declared its exchanges and queue                                                                                                                                                                                | integration       | `services/devices/tests/integration/discovery.int.test.ts`                                                                                                                                          |
 | AC-23 | On the compose stack, RabbitMQ reports the configured memory watermark and free-disk limit                                                                                                                                                                  | system            | `tests/system/rabbitmq.system.test.ts`                                                                                                                                                              |
-| AC-24 | Started while the database is missing, not migrated or refuses the password, `devices` consumes nothing and dead-letters nothing. It stores the waiting discoveries once the database is usable                                                             | integration       | `services/devices/tests/integration/startup.int.test.ts`                                                                                                                                            |
+| AC-24 | Started while the database is missing, not migrated, refuses the password or does not answer, `devices` consumes nothing and dead-letters nothing. It stores the waiting discoveries once the database is usable                                            | integration       | `services/devices/tests/integration/startup.int.test.ts`                                                                                                                                            |
 | AC-25 | A discovery whose payload names another device than its topic is logged and never published                                                                                                                                                                 | unit              | `services/device-ingest/src/server.test.ts`                                                                                                                                                         |
 | AC-26 | `docker stop` ends both images with exit code 0 within the grace period, also while they still wait for the database or RabbitMQ                                                                                                                            | system            | `tests/system/shutdown.system.test.ts`, `libs/service-runtime/run.test.ts`                                                                                                                          |
 

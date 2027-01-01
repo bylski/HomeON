@@ -1,3 +1,4 @@
+import { createServer, type Server, type Socket } from 'node:net'
 import path from 'node:path'
 import type { FullDeviceDTO } from '@home-on/devices-contract/devices'
 import drizzle, { migrate, sql } from '@home-on/drizzle'
@@ -61,6 +62,37 @@ const runMigrations = async () => {
   const db = drizzle('devices', relations)
   await migrate(db, { migrationsFolder: path.resolve(import.meta.dirname, '../../drizzle') })
   await db.$client.end()
+}
+
+/** A server that accepts connections and never says anything, like a frozen Postgres. */
+const startSilentServer = async () => {
+  const sockets = new Set<Socket>()
+  const server: Server = createServer((socket) => {
+    sockets.add(socket)
+    socket.on('error', () => {})
+  })
+  await new Promise<void>((resolve) => server.listen(0, resolve))
+  return {
+    port: String((server.address() as { port: number }).port),
+    connections: sockets,
+    close: () => {
+      for (const socket of sockets) socket.destroy()
+      server.close()
+    },
+  }
+}
+
+/** Keeps the tables locked, as a migration does, until the returned function is called. */
+const lockTable = async () => {
+  const db = drizzle('devices', relations)
+  const client = await db.$client.connect()
+  await client.query('begin')
+  await client.query('lock table devices in access exclusive mode')
+  return async () => {
+    await client.query('rollback')
+    client.release()
+    await db.$client.end()
+  }
 }
 
 describe('devices started before its database is usable', () => {
@@ -151,5 +183,41 @@ describe('devices started before its database is usable', () => {
       expect(await drainBodies(amqp, DEAD_LETTER_QUEUE)).toEqual([])
     },
     60_000,
+  )
+
+  it.each([
+    {
+      problem: 'the server accepts the connection',
+      hang: async () => {
+        const server = await startSilentServer()
+        process.env.POSTGRES_PORT = server.port
+        return async () => {
+          process.env.POSTGRES_PORT = testEnv.POSTGRES_PORT
+          server.close()
+        }
+      },
+    },
+    { problem: 'a table stays locked', hang: lockTable },
+  ])(
+    'logs and checks again when $problem but the check gets no answer',
+    async ({ hang }) => {
+      const warnings = vi.spyOn(console, 'warn')
+      const release = await hang()
+      let starting: Promise<void> | undefined
+      try {
+        starting = start(0).then((running) => void (app = running))
+        await vi.waitFor(() => expect(warnings.mock.calls.join('\n')).toMatch(/database.*time/i), {
+          timeout: 15_000,
+          interval: 50,
+        })
+        expect(app).toBeUndefined()
+      } finally {
+        await release()
+        await starting
+      }
+
+      expect((await fetch(`http://localhost:${app!.port}/discovery/devices`)).ok).toBe(true)
+    },
+    40_000,
   )
 })
