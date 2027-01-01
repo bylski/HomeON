@@ -309,6 +309,34 @@ describe('processMessage', () => {
     expectDeadLettered(channel, message)
   })
 
+  // the database layer's error quotes the query's parameters, which come from the payload
+  it.each([
+    'timeout exceeded when trying to connect',
+    'Connection terminated unexpectedly',
+    'Client has encountered a connection error and is not queryable',
+    'ECONNREFUSED 57P01 08006',
+  ])('dead-letters a rejected message whose own text is "%s"', async (text) => {
+    const channel = buildChannel()
+    const message = buildMessage(JSON.stringify({ ...event, name: text }))
+    const handle = vi.fn().mockRejectedValue(
+      new Error(`Failed query: insert into "devices"\nparams: kitchen,${text}`, {
+        cause: Object.assign(new Error(`invalid value: "${text}"`), { code: '22001' }),
+      }),
+    )
+
+    const processing = processMessage(channel as never, message, handle)
+    await vi.advanceTimersByTimeAsync(0)
+    try {
+      expect(handle).toHaveBeenCalledTimes(1)
+      expectDeadLettered(channel, message)
+    } finally {
+      // ends the retry loop of a failing run
+      channel.emit('close')
+      await vi.advanceTimersByTimeAsync(0)
+      await processing
+    }
+  })
+
   describe.each([
     ['ECONNREFUSED'],
     ['ECONNRESET'],

@@ -364,7 +364,9 @@ set also includes `EPIPE` and node-postgres's "Client has encountered a connecti
 queryable". The second one often arrives through the rollback: it runs on the dead connection too,
 and its error replaces the one that ended the transaction. Every connection also has an error
 listener while a query holds it, because without one the lost connection ended the process before
-any retry ran. Both services restart after a crash (`restart: unless-stopped` in `compose.yml`).
+any retry ran. The errors without a code are recognised by their whole message, because Drizzle's
+errors quote the payload, and a device name that contains such a text must not turn a permanent
+failure into an endless retry. Both services restart after a crash (`restart: unless-stopped` in `compose.yml`).
 Decided by Patryk Przybylski, who approved fixing all findings of that review.
 
 **Addendum (review of the finished branch): a database that is not set up yet.** Under A as first

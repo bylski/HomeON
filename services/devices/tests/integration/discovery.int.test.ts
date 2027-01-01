@@ -214,6 +214,16 @@ describe('devices discovery consumer', () => {
       expect((await getDevices()).map(({ id }) => id)).toEqual(['kitchen'])
     })
 
+    it('dead-letters a rejected message whose name reads like a lost connection', async () => {
+      const name = `Connection terminated unexpectedly ${'x'.repeat(100)}`
+      const rejected = JSON.stringify(sensorDevice('long', name))
+      await publishRawDiscovery(amqp, 'long', rejected)
+      await publishDiscovery(amqp, sensorDevice('kitchen'))
+
+      await waitForDevice('kitchen')
+      expect(await waitForDeadLetters(1)).toEqual([rejected])
+    })
+
     it('does not redeliver a dead-lettered message', async () => {
       await publishRawDiscovery(amqp, 'broken', 'not json')
       await waitForDeadLetters(1)

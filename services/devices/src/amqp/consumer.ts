@@ -36,8 +36,9 @@ const TEMPORARY_POSTGRES_CODES = new Set([
   '3D000',
   '42P01',
 ])
-// node-postgres reports these with a plain error and no code
-const TEMPORARY_MESSAGES = [
+// node-postgres reports these with a plain error and no code. Only a message that is exactly one of
+// them counts: the database layer's own errors quote the payload, which may contain any text
+const TEMPORARY_MESSAGES = new Set([
   // the pool has no free connection in time
   'timeout exceeded when trying to connect',
   // an established connection was dropped
@@ -45,7 +46,7 @@ const TEMPORARY_MESSAGES = [
   // a query on a connection that is already dead. A rollback there fails with this as well, and its
   // error replaces the one that ended the transaction
   'Client has encountered a connection error and is not queryable',
-]
+])
 
 // the database layer wraps driver errors, so the code may sit anywhere down the cause chain
 const MAX_CAUSE_DEPTH = 10
@@ -67,8 +68,7 @@ const isTemporaryError = (error: unknown): boolean => {
         return true
       }
     }
-    const { message } = current
-    if (TEMPORARY_MESSAGES.some((temporary) => message.includes(temporary))) {
+    if (TEMPORARY_MESSAGES.has(current.message)) {
       return true
     }
     current = current.cause
