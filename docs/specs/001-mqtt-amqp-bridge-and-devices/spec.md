@@ -582,7 +582,8 @@ when this spec was written. Versions are the ones the lockfile pins.
   for the publish, so a hung one cannot block shutdown, and the command returns to its queue.
   After the review of the finished branch, both services really call `stop()` on `SIGTERM` and
   `SIGINT`, and `devices` then closes its database pool. A stop that takes longer than 8 s exits with
-  an error, which is within the 10 s `docker stop` waits by default.
+  an error. `compose.yml` sets a grace period of 10 s, because Docker's default is shorter on some
+  machines.
 
 ## Acceptance criteria
 

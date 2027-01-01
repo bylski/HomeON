@@ -2,7 +2,7 @@ import { buildLogger } from '@home-on/logger/index'
 
 const logger = buildLogger('[Service]')
 
-// below the 10 s docker waits before it kills a container, so the log says why it took so long
+// below the stop grace period in the compose file, so a stop that hangs is logged instead of killed
 const STOP_TIMEOUT_MS = 8000
 
 type Service = { stop: () => Promise<void> }

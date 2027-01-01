@@ -4,6 +4,8 @@ services:
   device-ingest:
     # brings a crashed service back, and starts it again after a reboot of the host
     restart: unless-stopped
+    # longer than a service gives its own stop, and docker's default is not the same everywhere
+    stop_grace_period: 10s
     build:
       context: .
       dockerfile: services/device-ingest/Dockerfile
@@ -13,6 +15,7 @@ services:
 
   devices:
     restart: unless-stopped
+    stop_grace_period: 10s
     build:
       context: .
       dockerfile: services/devices/Dockerfile

@@ -51,7 +51,7 @@ describe('runService', () => {
     expect(exit).toHaveBeenCalledWith(0)
   })
 
-  it('exits with a failure before docker would kill it when the stop hangs', async () => {
+  it('exits with a failure before the grace period is over when the stop hangs', async () => {
     await runService(async () => ({ stop: () => new Promise<void>(() => {}) }))
 
     process.emit('SIGTERM')

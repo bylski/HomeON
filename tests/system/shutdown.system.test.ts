@@ -81,4 +81,11 @@ describe('a service stopped by docker', () => {
     },
     60_000,
   )
+
+  // a stop that hangs is ended by the service itself after 8 s, with a log line and its own exit code
+  it.each(['devices', 'device-ingest'])('%s is given more time than it takes itself', (service) => {
+    const id = runExtra(service)
+
+    expect(Number(docker('inspect', '-f', '{{.Config.StopTimeout}}', id))).toBeGreaterThan(8)
+  })
 })
