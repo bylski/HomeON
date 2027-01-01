@@ -20,8 +20,8 @@ const testEnv = inject('testEnv')
 const WITNESS = 'witness'
 // the share of the RAM RabbitMQ may use unless it is configured
 const DEFAULT_MEMORY_WATERMARK = 0.6
-// how long after a failure the bridge replays on a healthy connection
-const FIRST_RETRY_MS = 5000
+// how long after its second failure in a row the bridge replays on a healthy connection
+const SECOND_RETRY_MS = 10_000
 
 let app: Awaited<ReturnType<typeof start>> | undefined
 let publisher: mqttLib.MqttClient
@@ -35,31 +35,39 @@ const publishDiscovery = async (deviceId: string) => {
   await publisher.publishAsync(topic, JSON.stringify(event), { qos: 0, retain: true })
 }
 
-/** Collects the devices whose discoveries arrive, on a connection of its own for every look. */
+/** Waits until every expected discovery has arrived, on a connection of its own for every look. */
 const waitForDiscoveries = async (expected: string[], timeout: number) => {
-  const arrived = new Set<string>()
+  const arrived: string[] = []
   await vi.waitFor(
     async () => {
       const amqp = await connectTestAmqp()
       try {
         for (const message of await drainQueue(amqp, DISCOVERY_QUEUE)) {
-          arrived.add(JSON.parse(message.content.toString()).device_id)
+          arrived.push(JSON.parse(message.content.toString()).device_id)
         }
       } finally {
         await amqp.close().catch(() => {})
       }
-      expect([...arrived].sort()).toEqual([...expected].sort())
+      // more may arrive, because a publish the bridge gave up on can still get through
+      const missing = [...expected]
+      for (const deviceId of arrived) {
+        const index = missing.indexOf(deviceId)
+        if (index !== -1) missing.splice(index, 1)
+      }
+      expect(missing).toEqual([])
     },
     { timeout, interval: 200 },
   )
 }
 
 /** The bridge has given up on the publish, which is what makes it want a replay. */
-const waitForFailedPublish = (deviceId: string) =>
+const waitForFailedPublish = (deviceId: string, times = 1) =>
   vi.waitFor(
     () =>
-      expect(warnings.join('\n')).toMatch(new RegExp(`discovery v1.discovery.${deviceId} failed`)),
-    { timeout: 15_000, interval: 50 },
+      expect(
+        warnings.filter((text) => text.includes(`discovery v1.discovery.${deviceId} failed`)),
+      ).toHaveLength(times),
+    { timeout: 20_000, interval: 50 },
   )
 
 const rabbitmqctl = (...args: string[]) =>
@@ -107,14 +115,17 @@ describe('the bridge replays discoveries RabbitMQ did not take', () => {
     await rabbitmqctl('set_vm_memory_high_watermark', 'absolute', '1')
     try {
       await publishDiscovery('cellar')
-      await waitForFailedPublish('cellar')
+      // the second failure follows the replay of the first retry timer, and the next timer takes
+      // twice as long, which leaves time to lift the alarm before it
+      await waitForFailedPublish('cellar', 2)
       failedAt = Date.now()
     } finally {
       await rabbitmqctl('set_vm_memory_high_watermark', String(DEFAULT_MEMORY_WATERMARK))
     }
 
-    // the retry timer replays as well, so only an earlier replay comes from the unblock
-    const beforeTheTimer = failedAt + FIRST_RETRY_MS - 500 - Date.now()
-    await waitForDiscoveries([WITNESS, 'cellar'], beforeTheTimer)
+    // what the timer replayed during the alarm still arrives once, so the unblock has to bring the
+    // witness a second time, and sooner than the next timer does
+    const beforeTheTimer = failedAt + SECOND_RETRY_MS - 500 - Date.now()
+    await waitForDiscoveries([WITNESS, WITNESS, 'cellar'], beforeTheTimer)
   }, 60_000)
 })
