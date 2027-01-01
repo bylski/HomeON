@@ -1,0 +1,22 @@
+{
+  "name": "@home-on/service-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "What the entry file of every service needs: loading the env files and stopping on a signal.",
+  "exports": {
+    "./*": "./*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@home-on/logger": "workspace:*",
+    "dotenv": "^17.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.5"
+  }
+}

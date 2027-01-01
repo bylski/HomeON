@@ -62,6 +62,7 @@ shared by all devices. Each physical device has its own folder in `devices/<devi
 - Security: TLS for MQTT and HTTP, how the frontend and APIs are authenticated.
 - Where telemetry is stored (plain Postgres or a time-series extension) and which service owns it.
 - Controller scope.
-- Whether the MQTT broker, RabbitMQ and Postgres get added to `compose.yml`.
+- Whether the MQTT broker, RabbitMQ and Postgres get added to `compose.yml`. Until then they run
+  separately (see [conventions/tooling.md](conventions/tooling.md)).
 - Whether the Pi runs a 32- or 64-bit OS. It decides the image platform (`linux/arm/v7` or
   `linux/arm64`) and the ARM build check still to be added to CI.

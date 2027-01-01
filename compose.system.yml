@@ -5,6 +5,8 @@ services:
   device-ingest:
     # a crash must fail the run instead of being hidden by a restart
     restart: 'no'
+    # the test settings below are complete, so a developer's own env files must not leak in
+    env_file: !reset []
     environment:
       APP_PORT: 3000
       ENV_MQTT_HOST: mosquitto
@@ -28,6 +30,7 @@ services:
 
   devices:
     restart: 'no'
+    env_file: !reset []
     # migrations are applied here only; production deployments run the migration themselves
     command:
       - sh

@@ -35,3 +35,5 @@
 - Shared variables (MQTT broker, etc.) go in the root `.env.shared`. Service-specific variables go
   in `services/<name>/.env`. Each has a committed `.env.example` that must be kept up to date.
 - A service loads its envs in `src/envConfig.ts`, which must be the **first** import in the entry file (`src/main.ts`).
+  Both files are found from the sources and from the built output, and a variable that is already set
+  wins. Compose passes the same files in as the container's environment; images never contain them.

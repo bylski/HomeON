@@ -542,6 +542,11 @@ when this spec was written. Versions are the ones the lockfile pins.
   name is fixed in the service's code, as it was in device-ingest, so the example has no
   `POSTGRES_DB` (review round 3). Only the Postgres container in `compose.system.yml` sets it, to
   create the database.
+- **Settings in `compose.yml` (added after the review of the finished branch).** `compose.yml` passes
+  `.env.shared` and each service's `.env` in with `env_file`, and `tooling.md` lists what it needs to
+  run. The brokers and Postgres stay out of it. The same files are also found from the built output,
+  where the paths used to point to the wrong folder. The system stack resets `env_file`, so a
+  developer's settings cannot leak into the tests, and `.dockerignore` keeps env files out of images.
 - **RabbitMQ in the system stack.** It uses a named volume, a fixed `hostname`, a
   `rabbitmq-diagnostics -q ping` healthcheck and no published AMQP port. The bridge and `devices`
   start after it is healthy. The fixed hostname matters because RabbitMQ "stores data based on

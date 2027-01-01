@@ -63,6 +63,27 @@ docker run -d --name home-on-rabbitmq --hostname rabbitmq \
 
 Replace `user` and `password` with the values in `ENV_AMQP_URL` of your `.env.shared`.
 
+## Running `compose.yml`
+
+`compose.yml` starts only the HomeOn services. It needs these things first:
+
+- **Running brokers and Postgres.** They are not part of the file. Whether they will be is an open
+  question in [architecture.md](../architecture.md). Postgres needs an empty `devices` database.
+- **The env files.** Copy `.env.shared.example` to `.env.shared`, and `.env.example` to `.env` in
+  `services/device-ingest` and `services/devices`, and fill them in. Compose stops with an error
+  when one is missing. Hosts must be reachable from inside a container, where `localhost` is the
+  container itself: use the name or address of the machine, or `host.docker.internal` with Docker
+  Desktop. A port published on `127.0.0.1` only, as in "Local RabbitMQ" above, cannot be reached from
+  a container on Linux.
+- **The migrations.** `devices` waits until they have run:
+
+```
+docker compose run --rm devices sh -c 'cd services/devices && node_modules/.bin/drizzle-kit migrate'
+docker compose up -d --build
+```
+
+The services restart after a crash and after a reboot of the host.
+
 ## Setup notes
 
 - ESLint lives in `libs/eslint-config` (`@home-on/eslint-config`), re-exported by the root
