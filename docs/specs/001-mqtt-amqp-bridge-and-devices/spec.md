@@ -1,6 +1,6 @@
 # 001 · MQTT-AMQP bridge and devices service
 
-Status: locked · PR: — · 2026-11-05
+Status: implemented · PR: #4 · 2027-01-01
 
 ## Problem
 
