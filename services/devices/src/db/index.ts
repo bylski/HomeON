@@ -17,4 +17,7 @@ db.$client.on('connect', (client) => {
 // the pool repeats the error of an idle connection, drops it and connects again on the next query
 db.$client.on('error', () => {})
 
+/** Ends every connection, once the queries that still run have finished. */
+export const closeDatabase = () => db.$client.end()
+
 export default db

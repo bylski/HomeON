@@ -31,11 +31,12 @@ services:
   devices:
     restart: 'no'
     env_file: !reset []
-    # migrations are applied here only; production deployments run the migration themselves
+    # migrations are applied here only; production deployments run the migration themselves.
+    # exec makes the service the main process, which is the one docker sends the stop signal to
     command:
       - sh
       - -c
-      - cd services/devices && node_modules/.bin/drizzle-kit migrate && node dist/src/main.js
+      - cd services/devices && node_modules/.bin/drizzle-kit migrate && exec node dist/src/main.js
     environment:
       APP_PORT: 3000
       POSTGRES_HOST: postgres

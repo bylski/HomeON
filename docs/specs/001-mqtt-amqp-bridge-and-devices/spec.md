@@ -574,6 +574,9 @@ when this spec was written. Versions are the ones the lockfile pins.
   let readings pile up in Node memory, which D-7 A rules out.
 - **Shutdown wait.** On `stop()` the bridge cancels its command consumer and waits up to 2 s for a
   command in flight to be acked or requeued. A hung MQTT publish therefore cannot block shutdown.
+  After the review of the finished branch, both services really call `stop()` on `SIGTERM` and
+  `SIGINT`, and `devices` then closes its database pool. A stop that takes longer than 8 s exits with
+  an error, which is within the 10 s `docker stop` waits by default.
 
 ## Acceptance criteria
 
@@ -604,6 +607,7 @@ when this spec was written. Versions are the ones the lockfile pins.
 | AC-23 | On the compose stack, RabbitMQ reports the configured memory watermark and free-disk limit                                                                                                                                                                  | system            | `tests/system/rabbitmq.system.test.ts`                                                                                                                                                              |
 | AC-24 | Started while the database is missing, not migrated or refuses the password, `devices` consumes nothing and dead-letters nothing. It stores the waiting discoveries once the database is usable                                                             | integration       | `services/devices/tests/integration/startup.int.test.ts`                                                                                                                                            |
 | AC-25 | A discovery whose payload names another device than its topic is logged and never published                                                                                                                                                                 | unit              | `services/device-ingest/src/server.test.ts`                                                                                                                                                         |
+| AC-26 | `docker stop` ends both images with exit code 0 within the grace period, also while they still wait for the database or RabbitMQ                                                                                                                            | system            | `tests/system/shutdown.system.test.ts`, `libs/service-runtime/run.test.ts`                                                                                                                          |
 
 ## Known gaps
 

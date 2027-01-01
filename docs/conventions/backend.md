@@ -39,7 +39,9 @@ src/<module>/
 
 A service starts in three steps, split so tests can use each one on its own:
 
-- `src/main.ts`: loads envs and calls `start()`. Nothing else imports it.
+- `src/main.ts`: loads envs and runs `start()` through `runService`, which calls `stop()` on
+  `SIGTERM` and `SIGINT`. It also closes what lives as long as the process, such as the database
+  pool. Nothing else imports it.
 - `src/server.ts`: `start(port)` connects the brokers (MQTT, AMQP), registers listeners, starts
   HTTP and returns `stop()`. A service with a database first waits until it is reachable and
   migrated, retrying and logging, so it never consumes a message it cannot store.
