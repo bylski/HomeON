@@ -1,10 +1,13 @@
 services:
   device-ingest:
+    # brings a crashed service back, and starts it again after a reboot of the host
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/device-ingest/Dockerfile
 
   devices:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/devices/Dockerfile

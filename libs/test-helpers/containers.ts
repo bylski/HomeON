@@ -30,3 +30,8 @@ export const startContainer = async (id: string) => {
 export const restartContainer = async (id: string) => {
   await run('docker', ['restart', id])
 }
+
+/** Ends the container at once, like a crash, so nothing in it gets to close its connections. */
+export const killContainer = async (id: string) => {
+  await run('docker', ['kill', id])
+}

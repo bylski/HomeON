@@ -313,6 +313,7 @@ describe('processMessage', () => {
     ['ECONNREFUSED'],
     ['ECONNRESET'],
     ['ETIMEDOUT'],
+    ['EPIPE'],
     ['57P01'],
     ['57P02'],
     ['57P03'],
@@ -342,13 +343,23 @@ describe('processMessage', () => {
     })
   })
 
-  it('retries a connection that the pool reports terminated, which carries no code', async () => {
+  it.each([
+    ['a terminated connection', new Error('Connection terminated unexpectedly')],
+    [
+      'a connection that was already known to be dead',
+      new Error('Client has encountered a connection error and is not queryable'),
+    ],
+    [
+      // the rollback runs on the dead connection too, and its failure replaces the original one
+      'a rollback that failed on a dead connection',
+      new Error('Failed query: rollback', {
+        cause: new Error('Client has encountered a connection error and is not queryable'),
+      }),
+    ],
+  ])('retries %s, which carries no code', async (_what, error) => {
     const channel = buildChannel()
     const message = buildMessage(JSON.stringify(event))
-    const handle = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
-      .mockResolvedValue(undefined)
+    const handle = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined)
 
     const processing = processMessage(channel as never, message, handle)
     await vi.advanceTimersByTimeAsync(999)

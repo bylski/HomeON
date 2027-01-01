@@ -21,14 +21,21 @@ const TEMPORARY_SOCKET_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
   'ETIMEDOUT',
+  'EPIPE',
   'ENOTFOUND',
   'EAI_AGAIN',
 ])
 const TEMPORARY_POSTGRES_CODES = new Set(['57P01', '57P02', '57P03'])
-// node-postgres rejects with a plain error and no code when the pool has no free connection in time
-const POOL_TIMEOUT_MESSAGE = 'timeout exceeded when trying to connect'
-// node-postgres also drops an established connection with a plain error and no code
-const CONNECTION_TERMINATED_MESSAGE = 'Connection terminated unexpectedly'
+// node-postgres reports these with a plain error and no code
+const TEMPORARY_MESSAGES = [
+  // the pool has no free connection in time
+  'timeout exceeded when trying to connect',
+  // an established connection was dropped
+  'Connection terminated unexpectedly',
+  // a query on a connection that is already dead. A rollback there fails with this as well, and its
+  // error replaces the one that ended the transaction
+  'Client has encountered a connection error and is not queryable',
+]
 
 // the database layer wraps driver errors, so the code may sit anywhere down the cause chain
 const MAX_CAUSE_DEPTH = 10
@@ -50,10 +57,8 @@ const isTemporaryError = (error: unknown): boolean => {
         return true
       }
     }
-    if (
-      current.message.includes(POOL_TIMEOUT_MESSAGE) ||
-      current.message.includes(CONNECTION_TERMINATED_MESSAGE)
-    ) {
+    const { message } = current
+    if (TEMPORARY_MESSAGES.some((temporary) => message.includes(temporary))) {
       return true
     }
     current = current.cause

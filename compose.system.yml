@@ -3,6 +3,8 @@
 # freely (the tests look them up), so it never clashes with the dev stack or anything else.
 services:
   device-ingest:
+    # a crash must fail the run instead of being hidden by a restart
+    restart: 'no'
     environment:
       APP_PORT: 3000
       ENV_MQTT_HOST: mosquitto
@@ -25,6 +27,7 @@ services:
       retries: 30
 
   devices:
+    restart: 'no'
     # migrations are applied here only; production deployments run the migration themselves
     command:
       - sh
