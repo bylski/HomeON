@@ -44,6 +44,7 @@ Owns the device registry:
 
 - **discovery:** consumes discovery from RabbitMQ and upserts devices, their components, and
   metric/command metadata into Postgres. Exposes `GET /discovery/devices`.
+- **startup:** waits until its database is reachable and migrated before it consumes anything.
 
 ### controller (planned, name TBD)
 

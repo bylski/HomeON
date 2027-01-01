@@ -16,6 +16,8 @@ vi.mock('./discovery/index.js', async () => {
   return { router: Router(), handleDiscovery: vi.fn(async () => undefined) }
 })
 
+vi.mock('./db/readiness.js', () => ({ waitForDatabase: vi.fn(async () => undefined) }))
+
 const amqp = vi.hoisted(() => ({
   // how many of the next runs of the setups fail on a channel that stays open
   failSetupsKeepOpen: 0,

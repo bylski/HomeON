@@ -25,7 +25,17 @@ const TEMPORARY_SOCKET_CODES = new Set([
   'ENOTFOUND',
   'EAI_AGAIN',
 ])
-const TEMPORARY_POSTGRES_CODES = new Set(['57P01', '57P02', '57P03'])
+const TEMPORARY_POSTGRES_CODES = new Set([
+  // shutting down or starting up
+  '57P01',
+  '57P02',
+  '57P03',
+  // the setup is wrong, not the message: the password, the login, the database or a table is missing
+  '28P01',
+  '28000',
+  '3D000',
+  '42P01',
+])
 // node-postgres reports these with a plain error and no code
 const TEMPORARY_MESSAGES = [
   // the pool has no free connection in time

@@ -335,7 +335,8 @@ Under A, a failure is **temporary** when it is one of these:
 - A Node socket error: `ECONNREFUSED`, `ECONNRESET` or `ETIMEDOUT`.
 - A connection-pool timeout.
 
-Every other failure is permanent: a body that is not JSON, or a row the database rejects.
+Every other failure is permanent: a body that is not JSON, or a row the database rejects. The
+addenda below extend the temporary set and add a check at startup.
 
 Evidence: a missing dead-letter exchange means "the messages are silently dropped" [9]. A
 consumer that requeues a malformed message loops on it, because classic queues have no delivery
@@ -365,6 +366,21 @@ and its error replaces the one that ended the transaction. Every connection also
 listener while a query holds it, because without one the lost connection ended the process before
 any retry ran. Both services restart after a crash (`restart: unless-stopped` in `compose.yml`).
 Decided by Patryk Przybylski, who approved fixing all findings of that review.
+
+**Addendum (review of the finished branch): a database that is not set up yet.** Under A as first
+written, a missing table is a permanent failure, so starting `devices` before its migration
+dead-lettered every discovery. This changes A:
+
+- **At startup** `devices` checks that the database is reachable and has every table and column the
+  code uses. Until it has, the service logs the reason and checks again after 1 s, 2 s, 4 s and so on
+  up to 30 s. It connects to RabbitMQ and opens its HTTP port only afterwards, so discoveries wait in
+  their queue. On a first install the queue does not exist yet either, and the gap "Fresh RabbitMQ"
+  applies until the service has started.
+- **While running**, a missing table (`42P01`), a missing database (`3D000`) and a refused login
+  (`28P01`, `28000`) count as temporary. None of them depends on the message.
+
+The cost is that a wrong password or a forgotten migration shows up as a service that keeps waiting
+and logging, not as one that exits. Decided by Patryk Przybylski after the review.
 
 ### D-9 · Database for `devices` — **A new `devices` database** · decided by Patryk Przybylski
 
@@ -572,6 +588,7 @@ when this spec was written. Versions are the ones the lockfile pins.
 | AC-21 | A message on a `home-on/v1/commands/` topic is never published to AMQP by the bridge                                                                                                                                                                        | unit              | `services/device-ingest/src/server.test.ts`                                                                                                                                                         |
 | AC-22 | `devices` reports healthy only after it has declared its exchanges and queue                                                                                                                                                                                | integration       | `services/devices/tests/integration/discovery.int.test.ts`                                                                                                                                          |
 | AC-23 | On the compose stack, RabbitMQ reports the configured memory watermark and free-disk limit                                                                                                                                                                  | system            | `tests/system/rabbitmq.system.test.ts`                                                                                                                                                              |
+| AC-24 | Started while the database is missing, not migrated or refuses the password, `devices` consumes nothing and dead-letters nothing. It stores the waiting discoveries once the database is usable                                                             | integration       | `services/devices/tests/integration/startup.int.test.ts`                                                                                                                                            |
 
 ## Known gaps
 

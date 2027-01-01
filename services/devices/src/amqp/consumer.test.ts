@@ -321,6 +321,11 @@ describe('processMessage', () => {
     ['53300'],
     ['ENOTFOUND'],
     ['EAI_AGAIN'],
+    // the setup is wrong, not the message: the password, the login, the database or a table
+    ['28P01'],
+    ['28000'],
+    ['3D000'],
+    ['42P01'],
   ])('a temporary failure with code %s', (code) => {
     it('keeps the message unacked, retries after 1 s and stores it once the handler succeeds', async () => {
       const channel = buildChannel()
