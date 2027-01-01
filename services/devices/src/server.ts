@@ -10,7 +10,8 @@ const logger = buildLogger('[APP]')
 
 /**
  * Waits for the database, declares the AMQP topology, starts consuming and then starts the HTTP
- * server, so a listening port means the service can receive messages and store them. Port 0 lets the OS pick a free port (used by tests).
+ * server, so a listening port means the service can receive messages and store them. Port 0 lets the
+ * OS pick a free port (used by tests).
  */
 export const start = async (port: number) => {
   const amqpUrl = process.env.ENV_AMQP_URL
