@@ -402,10 +402,10 @@ Why: accepted the recommendation.
 These settings live in `config/rabbitmq/`. The system-test stack uses them now, and the Pi
 deployment will reuse them once the open `compose.yml` question is settled.
 
-| Option                                                                                                                                                                | For                                                        | Against                                                                                                                                            |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A. The plain `rabbitmq` image on a pinned 4.x tag, with an absolute memory watermark of 256 MiB, a container memory limit of 384 MiB, and a free-disk limit of 500 MB | Lighter. Its memory use is predictable on a 1 GB Pi.       | No web UI. Dead letters are seen in the logs (the bridge and `devices` log each body they dead-letter) and counted with `rabbitmqctl list_queues`. |
-| B. The management image                                                                                                                                               | A web UI that shows queues and lets you read dead letters. | The management plugin costs extra RAM (not measured).                                                                                              |
+| Option                                                                                                                                                                | For                                                        | Against                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A. The plain `rabbitmq` image on a pinned 4.x tag, with an absolute memory watermark of 256 MiB, a container memory limit of 384 MiB, and a free-disk limit of 500 MB | Lighter. Its memory use is predictable on a 1 GB Pi.       | No web UI. Dead letters are seen in the logs (the bridge and `devices` log each body they dead-letter, but not an expired command, which RabbitMQ dead-letters itself) and counted with `rabbitmqctl list_queues`. |
+| B. The management image                                                                                                                                               | A web UI that shows queues and lets you read dead letters. | The management plugin costs extra RAM (not measured).                                                                                                                                                              |
 
 Evidence: the official image is built for arm32v7 and arm64v8 [14]. By default a node uses about
 60% of the available RAM, and a resource alarm then blocks publishers [13]. "By default 50MB is
@@ -421,19 +421,24 @@ Why: accepted the recommendation.
 
 ### D-11 · How many dead letters are kept — **The newest 1000** · decided by Patryk Przybylski
 
-| Option                                                                           | For                                                                                                      | Against                                                                                                    |
-| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| A. The newest 1000. When the queue is full, the oldest dead letter is dropped    | Bounded RAM and SD-card use. The most recent failures, the ones you are likely to investigate, are kept. | Old dead letters disappear without a trace once 1000 newer ones exist. Their bodies are still in the logs. |
-| B. The first 1000. When the queue is full, new dead letters are refused and lost | Keeps the first failures of an incident, which often show its cause.                                     | A fresh failure is lost while the queue is full.                                                           |
-| C. No limit                                                                      | Nothing is lost.                                                                                         | A repeated failure can fill RAM and the SD card until RabbitMQ's alarms block every publisher.             |
+| Option                                                                           | For                                                                                                      | Against                                                                                                                                                            |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A. The newest 1000. When the queue is full, the oldest dead letter is dropped    | Bounded RAM and SD-card use. The most recent failures, the ones you are likely to investigate, are kept. | Old dead letters disappear once 1000 newer ones exist. The bodies a service dead-lettered are still in the logs; an expired command (D-6) is gone without a trace. |
+| B. The first 1000. When the queue is full, new dead letters are refused and lost | Keeps the first failures of an incident, which often show its cause.                                     | A fresh failure is lost while the queue is full.                                                                                                                   |
+| C. No limit                                                                      | Nothing is lost.                                                                                         | A repeated failure can fill RAM and the SD card until RabbitMQ's alarms block every publisher.                                                                     |
 
 Evidence: a length limit is one of the reasons RabbitMQ drops or dead-letters messages [9]. A
 memory alarm blocks publishers [13].
 
 Recommendation: A, because an unbounded queue can take the whole broker down, and the logs keep
-every body anyway.
+every body that a service dead-lettered.
 
 Why: accepted the recommendation.
+
+**Correction (review of the finished branch): expired commands are not logged.** D-10 and D-11 first
+said that the logs keep every dead letter. RabbitMQ moves an expired command to the dead-letter
+queue by itself, so no service sees it and its body is only in that queue, until 1000 newer dead
+letters push it out.
 
 ### D-12 · A channel that dies while the connection stays up — **Reconnect after 5 s only when our own setup fails** · decided by Patryk Przybylski
 

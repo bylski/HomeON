@@ -34,7 +34,9 @@ them. Shared names and the dead-letter setup live in `libs/amqp`.
 - `home-on.dead-letter` is a fanout exchange bound to the `dead-letter` queue.
 - The dead-letter queue has no dead-letter exchange of its own, so nothing loops. It keeps the
   newest 1000 messages and drops the oldest.
-- Whoever dead-letters a message logs its body, because the queue is bounded.
+- A service that dead-letters a message logs its body, because the queue is bounded. An expired
+  command is dead-lettered by RabbitMQ itself, so nothing logs it: it can only be read from the
+  queue, until newer dead letters push it out.
 
 ## Delivery rules
 
