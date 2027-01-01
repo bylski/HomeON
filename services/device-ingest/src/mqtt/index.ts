@@ -3,6 +3,8 @@ import { buildLogger } from '@home-on/logger/index'
 
 const logger = buildLogger('[MQTT]')
 
+const DISCONNECT_WAIT_MS = 1000
+
 export type MqttConnection = {
   isConnected: () => boolean
   /** Subscribes once; a topic the client already holds is skipped, so no retained messages are resent. */
@@ -13,7 +15,10 @@ export type MqttConnection = {
   onConnectionChange: (listener: (connected: boolean) => void) => void
   /** Resolves once the broker acknowledged the message (QoS 1). Commands are never retained. */
   publishCommand: (topic: string, payload: Buffer) => Promise<void>
-  /** Waits for publishes the broker has not acknowledged yet, unless it is told to abandon them. */
+  /**
+   * Gives the broker a moment to acknowledge outstanding publishes, unless it is told to abandon
+   * them, and to close its side. A broker that stopped answering is cut off.
+   */
   disconnect: (options: { abandonPublishes: boolean }) => Promise<void>
 }
 
@@ -70,7 +75,19 @@ export const connectMqtt = (): MqttConnection => {
       await client.publishAsync(topic, payload, { qos: 1, retain: false })
     },
     disconnect: async ({ abandonPublishes }) => {
-      await client.endAsync(abandonPublishes)
+      let giveUp: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        client.endAsync(abandonPublishes),
+        new Promise<void>((resolve) => {
+          giveUp = setTimeout(() => {
+            logger.warn('The MQTT broker does not answer the disconnect, closing the connection')
+            client.stream.destroy()
+            // the client never reports its end while e.g. a subscribe is unanswered
+            resolve()
+          }, DISCONNECT_WAIT_MS)
+        }),
+      ])
+      clearTimeout(giveUp)
     },
   }
 }

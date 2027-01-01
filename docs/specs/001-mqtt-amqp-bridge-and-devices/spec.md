@@ -583,6 +583,7 @@ when this spec was written. Versions are the ones the lockfile pins.
 - **Shutdown wait.** On `stop()` the bridge cancels its command consumer and waits up to 2 s for a
   command in flight to be acked or requeued. After that it closes the MQTT connection without waiting
   for the publish, so a hung one cannot block shutdown, and the command returns to its queue.
+  A broker that does not answer the disconnect either is cut off after 1 s.
   After the review of the finished branch, both services really call `stop()` on `SIGTERM` and
   `SIGINT`, and `devices` then closes its database pool. A stop that takes longer than 8 s exits with
   an error. `compose.yml` sets a grace period of 10 s, because Docker's default is shorter on some
