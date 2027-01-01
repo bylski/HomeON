@@ -1,9 +1,3 @@
-import dotenv from 'dotenv'
-import path from 'path'
+import { loadServiceEnv } from '@home-on/service-runtime/env'
 
-dotenv.config({
-  path: [
-    path.resolve(import.meta.dirname, '../../../.env.shared'),
-    path.resolve(import.meta.dirname, '../.env'),
-  ],
-})
+loadServiceEnv(import.meta.dirname)

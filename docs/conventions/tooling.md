@@ -45,6 +45,49 @@ MQTT topic structure and delivery rules, and frontend conventions (TBD).
   Claude edits, it auto-fixes and formats the file and reports remaining ESLint errors back to
   Claude, so AI-written code is fixed right away.
 
+## Local RabbitMQ
+
+Run the broker for local development with the port published on `localhost` only, the credentials
+from `.env.shared.example` and the plain image on the tag pinned in `compose.system.yml`. Use the
+same limits as `config/rabbitmq/rabbitmq.conf`. `--hostname` is fixed because the broker stores its
+data under a name derived from it.
+
+```
+docker run -d --name home-on-rabbitmq --hostname rabbitmq \
+  -p 127.0.0.1:5672:5672 \
+  -e RABBITMQ_DEFAULT_USER=user -e RABBITMQ_DEFAULT_PASS=password \
+  -v home-on-rabbitmq:/var/lib/rabbitmq \
+  -v "$(pwd)/config/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-home-on.conf:ro" \
+  rabbitmq:4.1.4-alpine
+```
+
+Replace `user` and `password` with the values in `ENV_AMQP_URL` of your `.env.shared`.
+
+## Running `compose.yml`
+
+`compose.yml` starts only the HomeOn services. It needs these things first:
+
+- **Running brokers and Postgres.** They are not part of the file. Whether they will be is an open
+  question in [architecture.md](../architecture.md). Postgres needs an empty `devices` database.
+- **The env files.** Copy `.env.shared.example` to `.env.shared`, and `.env.example` to `.env` in
+  `services/device-ingest` and `services/devices`, and fill them in. Compose stops with an error
+  when one is missing. Hosts must be reachable from inside a container, where `localhost` is the
+  container itself: use the name or address of the machine, or `host.docker.internal` with Docker
+  Desktop. A port published on `127.0.0.1` only, as in "Local RabbitMQ" above, cannot be reached from
+  a container on Linux.
+- **Values with a `$`.** Compose replaces `$name` inside an env file, which `dotenv` does not, so a
+  password with a `$` arrives cut short in the container. In a service's `.env`, put such a value in
+  single quotes, which both read the same way. In `.env.shared`, write `%24` inside `ENV_AMQP_URL`,
+  and avoid `$` in the MQTT password: the firmware build reads that file too and keeps the quotes.
+- **The migrations.** `devices` waits until they have run:
+
+```
+docker compose run --rm devices sh -c 'cd services/devices && node_modules/.bin/drizzle-kit migrate'
+docker compose up -d --build
+```
+
+The services restart after a crash and after a reboot of the host.
+
 ## Setup notes
 
 - ESLint lives in `libs/eslint-config` (`@home-on/eslint-config`), re-exported by the root

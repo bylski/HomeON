@@ -2,3 +2,6 @@ node_modules
 Dockerfile
 config
 firmware
+# containers get their settings from the environment, and an image must not carry credentials
+**/.env
+**/.env.shared

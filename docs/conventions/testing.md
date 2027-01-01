@@ -72,8 +72,13 @@ them, so it starts with the frontend.
 
 - Containers are started once per run and the migrations applied; every test starts from an empty
   database.
-- Tests talk to the service the way devices and the frontend do: they publish over MQTT and read
+- Tests talk to the service the way its neighbours do. The bridge's tests publish over MQTT and
+  read AMQP; the tests of a service that consumes AMQP publish to the `home-on` exchange and read
   results over REST.
+- RabbitMQ runs through Testcontainers' `GenericContainer`, on the same pinned image as the system
+  stack. Queues outlive a test on the broker, so purge them before each test. A test declares
+  the queues of services that do not run in that setup.
+- The bridge has no database, so its integration setup starts only Mosquitto and RabbitMQ.
 - Retained messages outlive a test on the broker, so clean up every retained message a test
   publishes.
 - Behaviour on a broker or database restart (reconnect, resubscribe, redelivery, retry) gets at

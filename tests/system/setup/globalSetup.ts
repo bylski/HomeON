@@ -35,7 +35,7 @@ export default (project: TestProject) => {
   }
 
   const stack = {
-    apiUrl: `http://localhost:${hostPort('device-ingest', 3000)}`,
+    apiUrl: `http://localhost:${hostPort('devices', 3000)}`,
     brokerUrl: `mqtt://localhost:${hostPort('mosquitto', 1883)}`,
   }
   project.provide('systemStack', stack)

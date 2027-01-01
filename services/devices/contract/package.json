@@ -1,0 +1,10 @@
+{
+  "name": "@home-on/devices-contract",
+  "version": "1.0.0",
+  "description": "DTOs the devices service returns.",
+  "type": "module",
+  "private": true,
+  "exports": {
+    "./*": "./*.ts"
+  }
+}

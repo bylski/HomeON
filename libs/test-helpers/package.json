@@ -1,0 +1,20 @@
+{
+  "name": "@home-on/test-helpers",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Helpers shared by the integration tests of the services: container control and AMQP queue inspection.",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "amqplib": "~2.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "typescript": "^7.0.2"
+  }
+}

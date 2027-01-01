@@ -15,5 +15,7 @@
   `tests/contract/`: every fixture must get the same verdict from the JSON schema and from Zod.
   When a schema changes, add a valid and an invalid fixture for the change.
 - REST DTOs (what a service's HTTP API returns) live in that service's `contract/` folder, e.g.
-  `services/device-ingest/contract/devices.ts`. Other packages (e.g. the frontend) import them
-  from there.
+  `services/devices/contract/devices.ts` (`@home-on/devices-contract`). Other packages (e.g. the
+  frontend) import them from there.
+- AMQP messages carry the same schema payloads. Their routing keys, headers and delivery rules are
+  in [amqp.md](amqp.md).

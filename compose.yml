@@ -1,7 +1,29 @@
+# The HomeOn services only. The MQTT broker, RabbitMQ and Postgres run elsewhere, and their addresses
+# and credentials come from the env files: docs/conventions/tooling.md says what has to be there.
 services:
   device-ingest:
+    # brings a crashed service back, and starts it again after a reboot of the host
+    restart: unless-stopped
+    # longer than a service gives its own stop, and docker's default is not the same everywhere
+    stop_grace_period: 10s
     build:
       context: .
       dockerfile: services/device-ingest/Dockerfile
+    env_file:
+      - .env.shared
+      - services/device-ingest/.env
+
+  devices:
+    restart: unless-stopped
+    stop_grace_period: 10s
+    build:
+      context: .
+      dockerfile: services/devices/Dockerfile
+    env_file:
+      - .env.shared
+      - services/devices/.env
+    environment:
+      # fixed, because the port published below has to match it
+      APP_PORT: 3000
     ports:
       - '3000:3000'

@@ -9,10 +9,19 @@ import {
 import { toSnakeCase } from 'drizzle-orm/casing'
 import { drizzle } from 'drizzle-orm/node-postgres'
 import type { PgTable } from 'drizzle-orm/pg-core'
+import type { PoolConfig } from 'pg'
 
-export default <TRelations extends AnyRelations>(dbName: string, relations: TRelations) =>
+/** Limits for a caller that must not wait forever. The pool sets none by default. */
+export type DbTimeouts = Pick<PoolConfig, 'connectionTimeoutMillis' | 'query_timeout'>
+
+export default <TRelations extends AnyRelations>(
+  dbName: string,
+  relations: TRelations,
+  timeouts: DbTimeouts = {},
+) =>
   drizzle({
     connection: {
+      ...timeouts,
       host: process.env.POSTGRES_HOST,
       port: +(process.env.POSTGRES_PORT ?? 5432),
       user: process.env.POSTGRES_USER,

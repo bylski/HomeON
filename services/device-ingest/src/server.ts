@@ -1,32 +1,36 @@
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { buildLogger } from '@home-on/logger/index'
-import { createApp } from './app.js'
-import * as mqtt from './mqtt/index.js'
-import * as discovery from './discovery/index.js'
+import { startForwarding } from './forwarding/index.js'
 
 const logger = buildLogger('[APP]')
 
 /**
- * Connects to MQTT, registers listeners and starts the HTTP server.
- * Port 0 lets the OS pick a free port (used by tests). Resolves once the server listens.
+ * Starts forwarding and the health endpoint. Port 0 lets the OS pick a free port (used by tests).
  */
 export const start = async (port: number) => {
-  mqtt.setup()
-  discovery.listeners()
+  const amqpUrl = process.env.ENV_AMQP_URL
+  if (!amqpUrl) {
+    throw new Error('ENV_AMQP_URL is not set')
+  }
+  const forwarding = startForwarding(amqpUrl)
 
-  mqtt.onEvent('home-on/v1/telemetry/', 'test_sensors/ultrasonic_sensor', (_topic, event) => {
-    logger.info(`Telemetry message: ${JSON.stringify(event)}`)
-  })
-
-  const server = createApp().listen(port)
+  const server = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      res.statusCode = forwarding.isHealthy() ? 200 : 503
+    } else {
+      res.statusCode = 404
+    }
+    res.end()
+  }).listen(port)
   await once(server, 'listening')
   const actualPort = (server.address() as AddressInfo).port
   logger.info(`Device-ingest listens on port ${actualPort}`)
 
   const stop = async () => {
     server.close()
-    await Promise.all([once(server, 'close'), mqtt.disconnect()])
+    await Promise.all([once(server, 'close'), forwarding.stop()])
   }
 
   return { port: actualPort, stop }
