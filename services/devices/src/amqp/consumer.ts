@@ -30,11 +30,14 @@ const TEMPORARY_POSTGRES_CODES = new Set([
   '57P01',
   '57P02',
   '57P03',
-  // the setup is wrong, not the message: the password, the login, the database or a table is missing
+  // the setup is wrong, not the message: the login is refused, the database, a table or a column is
+  // missing, or the database is read-only
   '28P01',
   '28000',
   '3D000',
   '42P01',
+  '42703',
+  '25006',
 ])
 // node-postgres reports these with a plain error and no code. Only a message that is exactly one of
 // them counts: the database layer's own errors quote the payload, which may contain any text

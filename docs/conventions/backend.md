@@ -32,8 +32,9 @@ src/<module>/
   Its modules go `index` -> `handlers` -> `services`, with the same rules.
 - An AMQP consumer's ack, retry and dead-lettering live in the `src/amqp/` wrapper. Handlers stay
   plain and throw on failure; the wrapper decides whether the failure is temporary or permanent.
-  Only a failure caused by the message itself is permanent. A database that is down, missing, not
-  migrated or refuses the login is temporary.
+  A database that is down, missing, not migrated, read-only or refuses the login is temporary,
+  because no message could be stored then. Every other failure is permanent, so an unexpected one
+  cannot block the queue.
 
 ## Entry point
 

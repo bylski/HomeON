@@ -378,8 +378,9 @@ dead-lettered every discovery. This changes A:
   up to 30 s. It connects to RabbitMQ and opens its HTTP port only afterwards, so discoveries wait in
   their queue. On a first install the queue does not exist yet either, and the gap "Fresh RabbitMQ"
   applies until the service has started.
-- **While running**, a missing table (`42P01`), a missing database (`3D000`) and a refused login
-  (`28P01`, `28000`) count as temporary. None of them depends on the message.
+- **While running**, a missing table (`42P01`) or column (`42703`), a missing database (`3D000`), a
+  read-only database (`25006`) and a refused login (`28P01`, `28000`) count as temporary. None of
+  them depends on the message, and no other message could be stored either.
 
 The cost is that a wrong password or a forgotten migration shows up as a service that keeps waiting
 and logging, not as one that exits. Decided by Patryk Przybylski after the review.
