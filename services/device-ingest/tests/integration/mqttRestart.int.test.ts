@@ -1,5 +1,11 @@
 import type { ComponentCommandEvent } from '@home-on/generated/events'
-import { drainQueue, startContainer, stopContainer } from '@home-on/test-helpers'
+import {
+  drainQueue,
+  pauseContainer,
+  startContainer,
+  stopContainer,
+  unpauseContainer,
+} from '@home-on/test-helpers'
 import type { ChannelModel } from 'amqplib'
 import * as mqttLib from 'mqtt'
 import { afterEach, beforeEach, describe, expect, inject, it, vi } from 'vitest'
@@ -46,7 +52,7 @@ const inspectQueue = async () => {
   return { messageCount, consumerCount }
 }
 
-describe('the bridge when Mosquitto restarts', () => {
+describe('the bridge when Mosquitto is unavailable', () => {
   beforeEach(async () => {
     received = []
     // a persistent session: the broker keeps commands for the device even if the bridge is back
@@ -102,4 +108,36 @@ describe('the bridge when Mosquitto restarts', () => {
     )
     expect(await drainQueue(amqp, DEAD_LETTER_QUEUE)).toEqual([])
   }, 90_000)
+
+  it.each([
+    { what: 'a command it never acknowledges', commands: [command(1)] },
+    { what: 'nothing in flight', commands: [] },
+  ])(
+    'stops in time while Mosquitto does not answer, with $what',
+    async ({ commands }) => {
+      await vi.waitFor(async () => expect((await inspectQueue()).consumerCount).toBe(1), {
+        timeout: 10_000,
+        interval: 100,
+      })
+      await pauseContainer(testEnv.MOSQUITTO_CONTAINER_ID)
+      let stopping: Promise<void> | undefined
+      try {
+        await sendCommands(...commands)
+        // the bridge holds the command, so it is not ready any more
+        await vi.waitFor(async () => expect((await inspectQueue()).messageCount).toBe(0))
+
+        let stopped = false
+        stopping = app!.stop().then(() => void (stopped = true))
+        // shorter than the time the process allows itself before it gives up
+        await vi.waitFor(() => expect(stopped).toBe(true), { timeout: 5000, interval: 50 })
+        // an unacknowledged command is not lost
+        expect((await inspectQueue()).messageCount).toBe(commands.length)
+      } finally {
+        await unpauseContainer(testEnv.MOSQUITTO_CONTAINER_ID)
+        await stopping
+        app = undefined
+      }
+    },
+    30_000,
+  )
 })

@@ -55,12 +55,15 @@ export const startForwarding = (amqpUrl: string) => {
       await amqp.setConsumingCommands(false).catch(() => {})
       // bounded, because a publish that MQTT never acknowledges must not block the shutdown
       let giveUp: ReturnType<typeof setTimeout> | undefined
-      await Promise.race([
-        Promise.allSettled([...inFlightCommands]),
-        new Promise((resolve) => (giveUp = setTimeout(resolve, IN_FLIGHT_COMMAND_WAIT_MS))),
+      const gaveUp = await Promise.race([
+        Promise.allSettled([...inFlightCommands]).then(() => false),
+        new Promise<boolean>(
+          (resolve) => (giveUp = setTimeout(() => resolve(true), IN_FLIGHT_COMMAND_WAIT_MS)),
+        ),
       ])
       clearTimeout(giveUp)
-      await Promise.all([mqtt.disconnect(), amqp.close()])
+      // closing the channel returns an abandoned command to its queue
+      await Promise.all([mqtt.disconnect({ abandonPublishes: gaveUp }), amqp.close()])
     },
   }
 }

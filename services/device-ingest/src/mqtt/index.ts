@@ -13,7 +13,8 @@ export type MqttConnection = {
   onConnectionChange: (listener: (connected: boolean) => void) => void
   /** Resolves once the broker acknowledged the message (QoS 1). Commands are never retained. */
   publishCommand: (topic: string, payload: Buffer) => Promise<void>
-  disconnect: () => Promise<void>
+  /** Waits for publishes the broker has not acknowledged yet, unless it is told to abandon them. */
+  disconnect: (options: { abandonPublishes: boolean }) => Promise<void>
 }
 
 export const connectMqtt = (): MqttConnection => {
@@ -68,8 +69,8 @@ export const connectMqtt = (): MqttConnection => {
     publishCommand: async (topic, payload) => {
       await client.publishAsync(topic, payload, { qos: 1, retain: false })
     },
-    disconnect: async () => {
-      await client.endAsync()
+    disconnect: async ({ abandonPublishes }) => {
+      await client.endAsync(abandonPublishes)
     },
   }
 }

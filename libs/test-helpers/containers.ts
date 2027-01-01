@@ -35,3 +35,12 @@ export const restartContainer = async (id: string) => {
 export const killContainer = async (id: string) => {
   await run('docker', ['kill', id])
 }
+
+/** Freezes the container: its connections stay open, but nothing answers on them any more. */
+export const pauseContainer = async (id: string) => {
+  await run('docker', ['pause', id])
+}
+
+export const unpauseContainer = async (id: string) => {
+  await run('docker', ['unpause', id])
+}

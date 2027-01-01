@@ -578,7 +578,8 @@ when this spec was written. Versions are the ones the lockfile pins.
   or once 100 telemetry publishes are waiting. Without a cap, a blocked but connected broker would
   let readings pile up in Node memory, which D-7 A rules out.
 - **Shutdown wait.** On `stop()` the bridge cancels its command consumer and waits up to 2 s for a
-  command in flight to be acked or requeued. A hung MQTT publish therefore cannot block shutdown.
+  command in flight to be acked or requeued. After that it closes the MQTT connection without waiting
+  for the publish, so a hung one cannot block shutdown, and the command returns to its queue.
   After the review of the finished branch, both services really call `stop()` on `SIGTERM` and
   `SIGINT`, and `devices` then closes its database pool. A stop that takes longer than 8 s exits with
   an error, which is within the 10 s `docker stop` waits by default.
