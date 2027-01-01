@@ -75,6 +75,10 @@ Replace `user` and `password` with the values in `ENV_AMQP_URL` of your `.env.sh
   container itself: use the name or address of the machine, or `host.docker.internal` with Docker
   Desktop. A port published on `127.0.0.1` only, as in "Local RabbitMQ" above, cannot be reached from
   a container on Linux.
+- **Values with a `$`.** Compose replaces `$name` inside an env file, which `dotenv` does not, so a
+  password with a `$` arrives cut short in the container. In a service's `.env`, put such a value in
+  single quotes, which both read the same way. In `.env.shared`, write `%24` inside `ENV_AMQP_URL`,
+  and avoid `$` in the MQTT password: the firmware build reads that file too and keeps the quotes.
 - **The migrations.** `devices` waits until they have run:
 
 ```

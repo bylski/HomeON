@@ -37,3 +37,4 @@
 - A service loads its envs in `src/envConfig.ts`, which must be the **first** import in the entry file (`src/main.ts`).
   Both files are found from the sources and from the built output, and a variable that is already set
   wins. Compose passes the same files in as the container's environment; images never contain them.
+  A value with a `$` needs care (see [tooling.md](tooling.md)).
